@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 
 const REPO_STORAGE_KEY = 'firenes_tv_github_repo_v1';
+const DEFAULT_GITHUB_REPO = 'iljaschellis-sys/Emulator';
 
 const ANDROID_FILES_OVERVIEW = [
   {
@@ -55,9 +56,10 @@ export const AboutView: React.FC = () => {
   const [selectedGuide, setSelectedGuide] = useState<'downloader' | 'adb' | 'github'>('downloader');
   const [repoInput, setRepoInput] = useState<string>(() => {
     try {
-      return localStorage.getItem(REPO_STORAGE_KEY) ?? '';
+      const saved = localStorage.getItem(REPO_STORAGE_KEY);
+      return saved && saved.trim() ? saved : DEFAULT_GITHUB_REPO;
     } catch {
-      return '';
+      return DEFAULT_GITHUB_REPO;
     }
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);

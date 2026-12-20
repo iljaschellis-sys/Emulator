@@ -1,5 +1,12 @@
 package com.firenestv.emulator.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -12,22 +19,29 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.tv.material3.Button
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
@@ -41,6 +55,7 @@ import com.firenestv.emulator.emulator.NesEmulatorScreen
 import com.firenestv.emulator.rom.RomImportSummary
 import com.firenestv.emulator.rom.RomImporter
 import kotlinx.coroutines.launch
+import java.io.File
 
 enum class TvMenuSection(val title: String) {
     LIBRARY("Spielebibliothek"),
@@ -69,21 +84,138 @@ fun MainTvApp() {
     var activeSection by remember { mutableStateOf(TvMenuSection.LIBRARY) }
     var activeRom by remember { mutableStateOf<RomEntity?>(null) }
     var importSummary by remember { mutableStateOf<RomImportSummary?>(null) }
+    var importStatusText by remember { mutableStateOf<String?>(null) }
+    var isImporting by remember { mutableStateOf(false) }
+
+    // Built-in Fire TV File Browser state (crash-free replacement for missing DocumentsUI on Fire OS)
+    var currentBrowserDir by remember {
+        mutableStateOf<File>(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?: Environment.getExternalStorageDirectory()
+                ?: importer.appExternalImportDir
+        )
+    }
+    var browserRefreshTick by remember { mutableStateOf(0) }
+
+    fun hasStorageAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    var storageGranted by remember { mutableStateOf(hasStorageAccess()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                storageGranted = hasStorageAccess()
+                browserRefreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        storageGranted = granted
+        browserRefreshTick++
+        importStatusText = if (granted) {
+            "Speicherzugriff aktiviert."
+        } else {
+            "Speicherzugriff abgelehnt. Bitte Berechtigung erlauben, damit Downloads angezeigt werden."
+        }
+    }
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
+            isImporting = true
+            importStatusText = "Importiere ${uris.size} Datei(en)…"
             var imported = 0
             val dupes = mutableListOf<String>()
             val invalid = mutableListOf<String>()
+            var lastError: String? = null
             for (uri in uris) {
                 val res = importer.importUri(uri)
                 imported += res.importedCount
                 dupes.addAll(res.duplicateNames)
                 invalid.addAll(res.invalidNames)
+                if (res.errorMessage != null) lastError = res.errorMessage
             }
-            importSummary = RomImportSummary(imported, dupes, invalid)
+            importSummary = RomImportSummary(imported, dupes, invalid, lastError)
+            importStatusText = null
+            isImporting = false
+        }
+    }
+
+    val getContentFallbackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isImporting = true
+            importStatusText = "Importiere Datei…"
+            importSummary = importer.importUri(uri)
+            importStatusText = null
+            isImporting = false
+        }
+    }
+
+    fun launchSafeSystemPicker() {
+        importStatusText = null
+        val safStarted = runCatching {
+            openDocumentLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+        }.isSuccess
+
+        if (safStarted) return
+
+        // Fire TV sticks often lack DocumentsUI (ACTION_OPEN_DOCUMENT). Try ACTION_GET_CONTENT safely.
+        val fallbackStarted = runCatching {
+            getContentFallbackLauncher.launch("*/*")
+        }.isSuccess
+
+        if (!fallbackStarted) {
+            importStatusText =
+                "Auf diesem Fire TV ist kein System-Dateiauswahldialog vorhanden. Bitte nutze einfach den integrierten Datei-Browser darunter (z. B. Downloads)."
+        }
+    }
+
+    fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val opened = runCatching {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                )
+                context.startActivity(intent)
+            }.isSuccess
+            if (!opened) {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }.onFailure {
+                    importStatusText =
+                        "Bitte erlaube den Speicherzugriff unter Fire-TV-Einstellungen → Apps → FireNES TV → Berechtigungen."
+                }
+            }
+        } else {
+            runCatching {
+                storagePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }.onFailure {
+                importStatusText =
+                    "Bitte erlaube den Speicherzugriff unter Fire-TV-Einstellungen → Apps → FireNES TV → Berechtigungen."
+            }
         }
     }
 
@@ -119,7 +251,13 @@ fun MainTvApp() {
             )
             TvMenuSection.entries.forEach { section ->
                 Button(
-                    onClick = { activeSection = section },
+                    onClick = {
+                        activeSection = section
+                        if (section == TvMenuSection.IMPORT) {
+                            storageGranted = hasStorageAccess()
+                            browserRefreshTick++
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(text = section.title, fontSize = 16.sp)
@@ -190,24 +328,150 @@ fun MainTvApp() {
                 }
 
                 TvMenuSection.IMPORT -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        Text(text = "ZIP-ROM importieren", color = Color.White, fontSize = 28.sp)
-                        Text(
-                            text = "Wähle einzelne .nes-ROMs oder ZIP-Archive über das Android Storage Access Framework aus. Mehrfache ROMs in einem ZIP werden automatisch erkannt und Duplikate per SHA-256 übersprungen.",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 16.sp
-                        )
-                        Button(onClick = {
-                            openDocumentLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-                        }) {
-                            Text("ROM-Dateien oder ZIP-Archiv auswählen", fontSize = 16.sp)
+                    val quickDirs = remember { importer.getQuickStartDirectories() }
+                    val browserEntries = remember(currentBrowserDir, browserRefreshTick, storageGranted) {
+                        importer.listDirectory(currentBrowserDir)
+                    }
+
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text(text = "ZIP-ROM importieren", color = Color.White, fontSize = 26.sp)
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = {
+                                storageGranted = hasStorageAccess()
+                                browserRefreshTick++
+                            }) {
+                                Text("Liste aktualisieren")
+                            }
+
+                            if (!storageGranted) {
+                                Button(onClick = { requestStorageAccess() }) {
+                                    Text("Speicherzugriff erlauben")
+                                }
+                            }
+
+                            Button(onClick = { launchSafeSystemPicker() }) {
+                                Text("System-Dateiauswahl (optional)")
+                            }
                         }
+
+                        // Quick folder shortcuts for Fire TV Remote
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            quickDirs.take(3).forEach { (label, dir) ->
+                                Button(onClick = {
+                                    currentBrowserDir = dir
+                                    browserRefreshTick++
+                                }) {
+                                    Text(label, fontSize = 13.sp)
+                                }
+                            }
+                        }
+
+                        importStatusText?.let { msg ->
+                            Text(text = msg, color = Color(0xFFFBBF24), fontSize = 14.sp)
+                        }
+
                         importSummary?.let { s ->
-                            Text(
-                                text = "Importiert: ${s.importedCount} · Duplikate: ${s.duplicateNames.size} · Ungültig: ${s.invalidNames.size}",
-                                color = Color(0xFF4ADE80),
-                                fontSize = 16.sp
-                            )
+                            val summaryColor = if (s.importedCount > 0) Color(0xFF4ADE80) else Color(0xFFF87171)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF141923), RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Importiert: ${s.importedCount} · Duplikate: ${s.duplicateNames.size} · Ungültig: ${s.invalidNames.size}",
+                                    color = summaryColor,
+                                    fontSize = 15.sp
+                                )
+                                s.errorMessage?.let { err ->
+                                    Text(text = "Fehler: $err", color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                                }
+                                if (s.invalidNames.isNotEmpty()) {
+                                    Text(
+                                        text = s.invalidNames.joinToString(", "),
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Ordner: ${currentBrowserDir.absolutePath}",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp
+                        )
+
+                        // Integrated crash-free Fire TV File Browser
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .background(Color(0xFF141923), RoundedCornerShape(16.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            currentBrowserDir.parentFile?.let { parent ->
+                                item(key = "__parent__") {
+                                    Button(
+                                        onClick = {
+                                            currentBrowserDir = parent
+                                            browserRefreshTick++
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("⬆ .. (Übergeordneter Ordner)", fontSize = 14.sp)
+                                    }
+                                }
+                            }
+
+                            if (browserEntries.isEmpty()) {
+                                item(key = "__empty__") {
+                                    Text(
+                                        text = if (!storageGranted) {
+                                            "Kein Zugriff auf diesen Ordner. Klicke oben auf „Speicherzugriff erlauben“, um ZIP-Dateien aus dem Downloads-Ordner anzuzeigen."
+                                        } else {
+                                            "Keine Ordner oder .zip/.nes-Dateien in diesem Verzeichnis gefunden."
+                                        },
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            } else {
+                                items(browserEntries, key = { it.file.absolutePath }) { entry ->
+                                    Button(
+                                        onClick = {
+                                            if (entry.isDirectory) {
+                                                currentBrowserDir = entry.file
+                                                browserRefreshTick++
+                                            } else if (!isImporting) {
+                                                scope.launch {
+                                                    isImporting = true
+                                                    importStatusText = "Importiere ${entry.label}…"
+                                                    importSummary = importer.importFile(entry.file)
+                                                    importStatusText = null
+                                                    isImporting = false
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        val prefix = if (entry.isDirectory) "📁 " else "🎮 "
+                                        val sizeInfo = if (entry.isDirectory) {
+                                            ""
+                                        } else {
+                                            " (${(entry.sizeBytes / 1024).coerceAtLeast(1)} KB)"
+                                        }
+                                        Text(text = "$prefix${entry.label}$sizeInfo", fontSize = 14.sp)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -1,2 +1,7 @@
 -keep class com.swordfish.libretrodroid.** { *; }
 -keepclassmembers class com.firenestv.emulator.data.** { *; }
+-keep class com.firenestv.emulator.data.** { *; }
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-dontwarn java.nio.file.**
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement

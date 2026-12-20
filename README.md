@@ -9,16 +9,15 @@ Ein nativer NES-Emulator in **Kotlin & Jetpack Compose for TV** (inklusive inter
 Bei jedem Push auf `main`/`master` (oder bei einem `v*`-Release-Tag) baut **GitHub Actions** automatisch beide APKs und veröffentlicht sie direkt als neuestes GitHub Release.
 
 - **Neueste Release-APK (für Amazon Fire TV & Android TV):**
-  `https://github.com/<DEIN-GITHUB-USER>/<DEIN-REPO>/releases/latest/download/FireNES-TV-release.apk`
+  [FireNES-TV-release.apk herunterladen](https://github.com/iljaschellis-sys/Emulator/releases/latest/download/FireNES-TV-release.apk)
 - **Neueste Debug-APK (für Tests):**
-  `https://github.com/<DEIN-GITHUB-USER>/<DEIN-REPO>/releases/latest/download/FireNES-TV-debug.apk`
+  [FireNES-TV-debug.apk herunterladen](https://github.com/iljaschellis-sys/Emulator/releases/latest/download/FireNES-TV-debug.apk)
 - **Alle Releases im Überblick:**
-  `https://github.com/<DEIN-GITHUB-USER>/<DEIN-REPO>/releases`
+  https://github.com/iljaschellis-sys/Emulator/releases
+- **Build-Status (GitHub Actions):**
+  https://github.com/iljaschellis-sys/Emulator/actions
 
-> **Hinweis bei 404-Fehler:**
-> 1. Ersetze `<DEIN-GITHUB-USER>/<DEIN-REPO>` durch deinen echten GitHub-Repository-Pfad (z. B. `maxmustermann/firenes-tv`).
-> 2. Prüfe im GitHub-Tab **Actions**, ob der Workflow **Android TV APK Build & Release** grün durchgelaufen ist und unter **Releases** mindestens eine Version veröffentlicht wurde.
-> 3. Falls dein Repository **privat** ist, funktionieren direkte Downloads auf dem Fire TV ohne Login nicht – stelle das Repository auf **Public** oder lade die APK manuell aus dem Tab **Releases** herunter.
+> **Hinweis:** Falls der direkte Link noch 404 liefert, prüfe im Tab **Actions**, ob der Workflow **Android TV APK Build & Release** grün durchgelaufen ist und das Repository auf **Public** steht.
 
 ---
 
