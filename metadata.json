@@ -1,0 +1,8 @@
+{
+  "name": "FireNES TV",
+  "description": "NES-Emulator für Amazon Fire TV & Android TV mit ZIP-ROM-Manager, Save States, Gamepad-Steuerung und nativem Kotlin-Android-Projekt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
