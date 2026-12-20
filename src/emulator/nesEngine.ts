@@ -33,6 +33,8 @@ class NesAudioOutput {
   private rightRing = new Float32Array(8192);
   private writePtr = 0;
   private readPtr = 0;
+  private lastL = 0;
+  private lastR = 0;
   private enabled = true;
   private volume = 0.75;
 
@@ -60,12 +62,17 @@ class NesAudioOutput {
 
       for (let i = 0; i < len; i++) {
         if (this.readPtr !== this.writePtr) {
-          outL[i] = this.leftRing[this.readPtr];
-          outR[i] = this.rightRing[this.readPtr];
+          this.lastL = this.leftRing[this.readPtr];
+          this.lastR = this.rightRing[this.readPtr];
+          outL[i] = this.lastL;
+          outR[i] = this.lastR;
           this.readPtr = (this.readPtr + 1) & (this.bufferSize - 1);
         } else {
-          outL[i] = 0;
-          outR[i] = 0;
+          // Soft exponential decay prevents popping on brief underruns
+          this.lastL *= 0.96;
+          this.lastR *= 0.96;
+          outL[i] = this.lastL;
+          outR[i] = this.lastR;
         }
       }
     };

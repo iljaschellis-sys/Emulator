@@ -9,10 +9,13 @@ import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.firenestv.emulator.input.ControllerMonitor
 import com.firenestv.emulator.input.EmulatorInputBridge
 import com.firenestv.emulator.ui.MainTvApp
 
 class MainActivity : ComponentActivity() {
+    private var controllerMonitor: ControllerMonitor? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -21,9 +24,23 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
 
+        controllerMonitor = ControllerMonitor(this).also { it.start() }
+
         setContent {
             MainTvApp()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        controllerMonitor?.refresh()
+        hideSystemBars()
+    }
+
+    override fun onDestroy() {
+        controllerMonitor?.stop()
+        controllerMonitor = null
+        super.onDestroy()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

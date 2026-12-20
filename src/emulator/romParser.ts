@@ -26,6 +26,8 @@ export interface ParsedInesHeader {
   mapperName: string;
   mirroring: 'Horizontal' | 'Vertikal' | 'Vier-Screen';
   hasBattery: boolean;
+  isNes2: boolean;
+  isChrRam: boolean;
 }
 
 export function parseInesHeader(bytes: Uint8Array): ParsedInesHeader | null {
@@ -40,17 +42,50 @@ export function parseInesHeader(bytes: Uint8Array): ParsedInesHeader | null {
     return null;
   }
 
-  const prgBanks = bytes[4];
-  const chrBanks = bytes[5];
+  const prgLsb = bytes[4];
+  const chrLsb = bytes[5];
   const flags6 = bytes[6];
   const flags7 = bytes[7];
+  const flags8 = bytes[8];
+  const flags9 = bytes[9];
 
-  if (prgBanks === 0) return null;
-
+  const isNes2 = (flags7 & 0x0c) === 0x08;
   const mapperLo = (flags6 >> 4) & 0x0f;
   const mapperHi = flags7 & 0xf0;
-  const mapperId = mapperHi | mapperLo;
+  const mapperId = isNes2
+    ? ((flags8 & 0x0f) << 8) | mapperHi | mapperLo
+    : mapperHi | mapperLo;
+
+  let prgBytes = prgLsb * 16 * 1024;
+  let chrBytes = chrLsb * 8 * 1024;
+
+  if (isNes2) {
+    const prgMsb = flags9 & 0x0f;
+    const chrMsb = (flags9 >> 4) & 0x0f;
+    if (prgMsb === 0x0f) {
+      const exp = (prgLsb >> 2) & 0x3f;
+      const mul = (prgLsb & 0x03) * 2 + 1;
+      if (exp > 22) return null;
+      prgBytes = (1 << exp) * mul;
+    } else {
+      prgBytes = ((prgMsb << 8) | prgLsb) * 16 * 1024;
+    }
+    if (chrMsb === 0x0f) {
+      const exp = (chrLsb >> 2) & 0x3f;
+      const mul = (chrLsb & 0x03) * 2 + 1;
+      if (exp > 22) return null;
+      chrBytes = (1 << exp) * mul;
+    } else {
+      chrBytes = ((chrMsb << 8) | chrLsb) * 8 * 1024;
+    }
+  }
+
+  if (prgBytes <= 0) return null;
+
+  const hasTrainer = (flags6 & 0x04) !== 0;
   const hasBattery = (flags6 & 0x02) !== 0;
+  const expectedMinSize = 16 + (hasTrainer ? 512 : 0) + prgBytes + chrBytes;
+  if (bytes.length < expectedMinSize) return null;
 
   let mirroring: 'Horizontal' | 'Vertikal' | 'Vier-Screen' = 'Horizontal';
   if ((flags6 & 0x08) !== 0) {
@@ -60,12 +95,14 @@ export function parseInesHeader(bytes: Uint8Array): ParsedInesHeader | null {
   }
 
   return {
-    prgBanks,
-    chrBanks,
+    prgBanks: Math.max(1, Math.round(prgBytes / (16 * 1024))),
+    chrBanks: Math.round(chrBytes / (8 * 1024)),
     mapperId,
     mapperName: MAPPER_NAMES[mapperId] ?? `Mapper ${mapperId}`,
     mirroring,
     hasBattery,
+    isNes2,
+    isChrRam: chrBytes === 0,
   };
 }
 
@@ -154,6 +191,8 @@ export async function createRomRecordFromBytes(
     isFavorite: false,
     coverVariant: options?.coverVariant ?? pickCoverVariant(title, options?.isHomebrew),
     isHomebrew: options?.isHomebrew,
+    isNes2: header.isNes2,
+    isChrRam: header.isChrRam,
     data: bytes,
   };
 }

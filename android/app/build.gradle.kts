@@ -113,4 +113,7 @@ dependencies {
     // DataStore Preferences for TV Video/Audio/Gamepad Settings
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Unit Tests
+    testImplementation("junit:junit:4.13.2")
 }

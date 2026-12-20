@@ -75,6 +75,9 @@ export interface RomRecord {
   isFavorite: boolean;
   coverVariant: 'starfield' | 'citadel' | 'hardware';
   isHomebrew?: boolean;
+  isNes2?: boolean;
+  isChrRam?: boolean;
+  playTimeMs?: number;
 }
 
 export interface RomWithData extends RomRecord {
@@ -88,6 +91,7 @@ export interface SaveStateRecord {
   savedAt: number;
   thumbnail: string; // data URL
   stateJson: string;
+  romHash?: string;
 }
 
 export interface ImportReport {

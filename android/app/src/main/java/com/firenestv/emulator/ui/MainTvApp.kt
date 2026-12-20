@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.view.KeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,12 +26,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -43,11 +46,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,6 +84,9 @@ import com.firenestv.emulator.update.ReleaseInfo
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class TvMenuSection(val title: String) {
     LIBRARY("Spielebibliothek"),
@@ -95,8 +106,14 @@ private enum class RemapTarget(val label: String) {
 
 private enum class TvSortOrder(val label: String) {
     NAME("A–Z"),
-    RECENT("Zuletzt gespielt"),
-    ADDED("Neueste")
+    RECENT("Zuletzt"),
+    ADDED("Neueste"),
+    PLAYTIME("Spielzeit")
+}
+
+private fun formatDateShort(ts: Long?): String {
+    if (ts == null || ts <= 0L) return "Noch nie"
+    return SimpleDateFormat("dd.MM.yyyy · HH:mm", Locale.GERMANY).format(Date(ts))
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -114,11 +131,14 @@ fun MainTvApp() {
     val recentRoms by romDao.observeRecent().collectAsState(initial = emptyList())
     val favoriteRoms by romDao.observeFavorites().collectAsState(initial = emptyList())
     val settings by settingsRepo.settingsFlow.collectAsState(initial = TvEmulatorSettings())
+    val connectedControllers by EmulatorInputBridge.connectedControllers.collectAsState()
 
     var activeSection by remember { mutableStateOf(TvMenuSection.LIBRARY) }
     var activeRom by remember { mutableStateOf<RomEntity?>(null) }
     var activeAutoLoadSlot by remember { mutableStateOf<Int?>(null) }
     var sortOrder by remember { mutableStateOf(TvSortOrder.NAME) }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedDetailRomId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteRom by remember { mutableStateOf<RomEntity?>(null) }
     var savesRefreshTick by remember { mutableStateOf(0) }
     var importSummary by remember { mutableStateOf<RomImportSummary?>(null) }
@@ -151,6 +171,20 @@ fun MainTvApp() {
                 context,
                 Manifest.permission.READ_EXTERNAL_STORAGE
             ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun startRom(rom: RomEntity, explicitSlot: Int? = null) {
+        val targetSlot = explicitSlot ?: if (settings.autoLoadLatest) {
+            saveManager.getLatestSlot(rom.id, rom.sha256)?.slot
+        } else {
+            null
+        }
+        selectedDetailRomId = null
+        scope.launch {
+            romDao.markPlayed(rom.id, System.currentTimeMillis())
+            activeAutoLoadSlot = targetSlot
+            activeRom = rom
         }
     }
 
@@ -296,13 +330,23 @@ fun MainTvApp() {
         }
     }
 
-    if (activeRom != null) {
+    val playingRom = activeRom
+    if (playingRom != null) {
         NesEmulatorScreen(
-            rom = activeRom!!,
+            rom = playingRom,
             settings = settings,
             autoLoadSlot = activeAutoLoadSlot,
             onUpdateSettings = { transform -> scope.launch { settingsRepo.update(transform) } },
-            onExit = {
+            onExit = { sessionDurationMs ->
+                scope.launch {
+                    if (sessionDurationMs >= 1000L) {
+                        romDao.recordPlaySession(
+                            id = playingRom.id,
+                            timestamp = System.currentTimeMillis(),
+                            durationMs = sessionDurationMs
+                        )
+                    }
+                }
                 activeRom = null
                 activeAutoLoadSlot = null
                 savesRefreshTick++
@@ -316,13 +360,13 @@ fun MainTvApp() {
             .fillMaxSize()
             .background(TvColors.Canvas)
     ) {
-        // Sleek Obsidian & Crimson TV Sidebar
+        // Obsidian & Crimson Fire TV Sidebar
         Column(
             modifier = Modifier
                 .width(276.dp)
                 .fillMaxHeight()
                 .background(TvColors.Sidebar)
-                .padding(horizontal = 20.dp, vertical = 26.dp),
+                .padding(horizontal = 20.dp, vertical = 24.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -333,7 +377,7 @@ fun MainTvApp() {
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(40.dp)
                             .background(TvColors.Accent, RoundedCornerShape(10.dp)),
                         contentAlignment = Alignment.Center
                     ) {
@@ -359,7 +403,7 @@ fun MainTvApp() {
                     }
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
 
                 TvMenuSection.entries.forEach { section ->
                     val countSuffix = when (section) {
@@ -392,9 +436,21 @@ fun MainTvApp() {
                     .background(TvColors.CardSubtle, RoundedCornerShape(12.dp))
                     .border(1.dp, Color(0x14FFFFFF), RoundedCornerShape(12.dp))
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(text = "Steuerung", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                val controllerSummary = connectedControllers.firstOrNull()
+                Text(
+                    text = if (controllerSummary != null) {
+                        "● ${controllerSummary.kind}: ${controllerSummary.name}"
+                    } else {
+                        "Fernbedienung aktiv"
+                    },
+                    color = if (controllerSummary != null) TvColors.Success else Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Text(text = "D-Pad · OK · Zurück", color = TvColors.TextSecondary, fontSize = 11.sp)
                 Text(text = "Gamepad: L1 Save · R1 Load", color = TvColors.TextMuted, fontSize = 11.sp)
             }
@@ -405,7 +461,7 @@ fun MainTvApp() {
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .padding(horizontal = 32.dp, vertical = 26.dp)
+                .padding(horizontal = 32.dp, vertical = 24.dp)
         ) {
             when (activeSection) {
                 TvMenuSection.LIBRARY, TvMenuSection.RECENT, TvMenuSection.FAVORITES -> {
@@ -414,11 +470,22 @@ fun MainTvApp() {
                         TvMenuSection.RECENT -> recentRoms
                         else -> favoriteRoms
                     }
-                    val sortedItems = remember(baseItems, sortOrder) {
+                    val filteredAndSorted = remember(baseItems, sortOrder, searchQuery) {
+                        val q = searchQuery.trim().lowercase()
+                        val filtered = if (q.isEmpty()) {
+                            baseItems
+                        } else {
+                            baseItems.filter {
+                                it.title.lowercase().contains(q) ||
+                                    it.fileName.lowercase().contains(q) ||
+                                    it.mapperName.lowercase().contains(q)
+                            }
+                        }
                         when (sortOrder) {
-                            TvSortOrder.NAME -> baseItems.sortedBy { it.title.lowercase() }
-                            TvSortOrder.RECENT -> baseItems.sortedByDescending { it.lastPlayedAt ?: 0L }
-                            TvSortOrder.ADDED -> baseItems.sortedByDescending { it.addedAt }
+                            TvSortOrder.NAME -> filtered.sortedBy { it.title.lowercase() }
+                            TvSortOrder.RECENT -> filtered.sortedByDescending { it.lastPlayedAt ?: 0L }
+                            TvSortOrder.ADDED -> filtered.sortedByDescending { it.addedAt }
+                            TvSortOrder.PLAYTIME -> filtered.sortedByDescending { it.totalPlayTimeMs }
                         }
                     }
 
@@ -426,25 +493,25 @@ fun MainTvApp() {
                         recentRoms.firstOrNull() ?: allRoms.firstOrNull()
                     }
                     val heroLatestSave = remember(heroRom?.id, savesRefreshTick) {
-                        heroRom?.let { saveManager.getLatestSlot(it.id) }
+                        heroRom?.let { saveManager.getLatestSlot(it.id, it.sha256) }
                     }
 
                     Column(
                         modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        // Sleek TV Hero Card on Library Home
+                        // Hero Resume Card on Library Home
                         if (activeSection == TvMenuSection.LIBRARY && heroRom != null) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(
                                         Brush.horizontalGradient(
-                                            listOf(Color(0xFF1D151B), Color(0xFF141923))
+                                            listOf(Color(0xFF211319), Color(0xFF141923))
                                         ),
                                         RoundedCornerShape(18.dp)
                                     )
-                                    .border(1.dp, Color(0x33DC2626), RoundedCornerShape(18.dp))
+                                    .border(1.dp, Color(0x3ADC2626), RoundedCornerShape(18.dp))
                                     .padding(horizontal = 24.dp, vertical = 18.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
@@ -456,7 +523,8 @@ fun MainTvApp() {
                                     Text(
                                         text = if (heroRom.lastPlayedAt != null) "Zuletzt gespielt" else "Bereit zum Start",
                                         color = Color(0xFFFCA5A5),
-                                        fontSize = 12.sp
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
                                     Text(
                                         text = heroRom.title,
@@ -466,14 +534,20 @@ fun MainTvApp() {
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val metaParts = buildList {
+                                        add(heroRom.mapperName)
+                                        if (heroRom.isNes2) add("NES 2.0")
+                                        if (heroRom.totalPlayTimeMs >= 60_000L) add(formatPlayTime(heroRom.totalPlayTimeMs))
+                                        if (heroLatestSave != null) {
+                                            add("${heroLatestSave.label} (${heroLatestSave.formattedTime})")
+                                        }
+                                    }
                                     Text(
-                                        text = if (heroLatestSave != null) {
-                                            "${heroRom.mapperName} · Spielstand: ${heroLatestSave.label} (${heroLatestSave.formattedTime})"
-                                        } else {
-                                            "${heroRom.mapperName} · ${(heroRom.sizeBytes / 1024).coerceAtLeast(1)} KB"
-                                        },
+                                        text = metaParts.joinToString(" · "),
                                         color = TvColors.TextSecondary,
-                                        fontSize = 13.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
 
@@ -482,31 +556,71 @@ fun MainTvApp() {
                                         TvActionButton(
                                             text = "Fortsetzen",
                                             isPrimary = true,
-                                            onClick = {
-                                                scope.launch {
-                                                    romDao.markPlayed(heroRom.id, System.currentTimeMillis())
-                                                    activeAutoLoadSlot = heroLatestSave.slot
-                                                    activeRom = heroRom
-                                                }
-                                            }
+                                            onClick = { startRom(heroRom, heroLatestSave.slot) }
                                         )
                                     }
                                     TvActionButton(
                                         text = if (heroLatestSave != null) "Neu starten" else "Jetzt spielen",
                                         isPrimary = heroLatestSave == null,
-                                        onClick = {
-                                            scope.launch {
-                                                romDao.markPlayed(heroRom.id, System.currentTimeMillis())
-                                                activeAutoLoadSlot = null
-                                                activeRom = heroRom
-                                            }
-                                        }
+                                        onClick = { startRom(heroRom, null) }
+                                    )
+                                    TvActionButton(
+                                        text = "Details",
+                                        onClick = { selectedDetailRomId = heroRom.id }
                                     )
                                 }
                             }
                         }
 
-                        // Header & Sort Controls
+                        // Horizontal Recent Carousel on Library Home when multiple games were played
+                        if (activeSection == TvMenuSection.LIBRARY && recentRoms.size >= 2 && searchQuery.isBlank()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Schnellstart · Zuletzt gespielt",
+                                    color = TvColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    items(recentRoms.take(8), key = { "carousel_${it.id}" }) { rom ->
+                                        val latest = remember(rom.id, savesRefreshTick) {
+                                            saveManager.getLatestSlot(rom.id, rom.sha256)
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .width(230.dp)
+                                                .background(TvColors.CardElevated, RoundedCornerShape(14.dp))
+                                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(14.dp))
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = rom.title,
+                                                color = Color.White,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${rom.mapperName} · ${formatPlayTime(rom.totalPlayTimeMs)}",
+                                                color = TvColors.TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            TvActionButton(
+                                                text = if (latest != null) "Fortsetzen" else "Starten",
+                                                isPrimary = latest != null,
+                                                fontSizeSp = 12,
+                                                onClick = { startRom(rom, latest?.slot) },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Header, Search Box & Sort Controls
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -516,43 +630,74 @@ fun MainTvApp() {
                                 Text(
                                     text = activeSection.title,
                                     color = Color.White,
-                                    fontSize = 26.sp,
+                                    fontSize = 24.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "${sortedItems.size} Spiele · ${favoriteRoms.size} Favoriten",
+                                    text = "${filteredAndSorted.size} Spiele · ${favoriteRoms.size} Favoriten",
                                     color = TvColors.TextSecondary,
                                     fontSize = 12.sp
                                 )
                             }
 
-                            if (sortedItems.size > 1) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TvSortOrder.entries.forEach { order ->
-                                        TvActionButton(
-                                            text = order.label,
-                                            isActive = sortOrder == order,
-                                            fontSizeSp = 12,
-                                            onClick = { sortOrder = order }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                // Lightweight TV Search Input
+                                Box(
+                                    modifier = Modifier
+                                        .width(200.dp)
+                                        .background(TvColors.Card, RoundedCornerShape(10.dp))
+                                        .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    if (searchQuery.isEmpty()) {
+                                        Text(
+                                            text = "Suchen…",
+                                            color = TvColors.TextMuted,
+                                            fontSize = 13.sp
                                         )
+                                    }
+                                    BasicTextField(
+                                        value = searchQuery,
+                                        onValueChange = { searchQuery = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                        cursorBrush = SolidColor(TvColors.AccentFocus),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                if (searchQuery.isNotEmpty()) {
+                                    TvActionButton(
+                                        text = "✕",
+                                        fontSizeSp = 12,
+                                        onClick = { searchQuery = "" }
+                                    )
+                                }
+
+                                if (baseItems.size > 1) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TvSortOrder.entries.forEach { order ->
+                                            TvActionButton(
+                                                text = order.label,
+                                                isActive = sortOrder == order,
+                                                fontSizeSp = 12,
+                                                onClick = { sortOrder = order }
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        if (sortedItems.isEmpty()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(TvColors.Card, RoundedCornerShape(18.dp))
-                                    .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(18.dp))
-                                    .padding(32.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
+                        if (filteredAndSorted.isEmpty()) {
+                            TvSectionCard(modifier = Modifier.fillMaxWidth()) {
                                 Text(
-                                    text = when (activeSection) {
-                                        TvMenuSection.FAVORITES -> "Noch keine Favoriten markiert"
-                                        TvMenuSection.RECENT -> "Noch keine Spiele gestartet"
+                                    text = when {
+                                        searchQuery.isNotBlank() -> "Keine Spiele für „$searchQuery“ gefunden"
+                                        activeSection == TvMenuSection.FAVORITES -> "Noch keine Favoriten markiert"
+                                        activeSection == TvMenuSection.RECENT -> "Noch keine Spiele gestartet"
                                         else -> "Deine Spielebibliothek ist noch leer"
                                     },
                                     color = Color.White,
@@ -560,11 +705,11 @@ fun MainTvApp() {
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Importiere deine eigenen .nes-Dateien oder ZIP-Archive direkt über den integrierten Datei-Browser.",
+                                    text = "Importiere deine eigenen .nes-Dateien oder ZIP-Archive direkt über den integrierten Datei-Browser (auch per USB-Speicher).",
                                     color = TvColors.TextSecondary,
                                     fontSize = 14.sp
                                 )
-                                if (activeSection == TvMenuSection.LIBRARY) {
+                                if (activeSection == TvMenuSection.LIBRARY && searchQuery.isBlank()) {
                                     TvActionButton(
                                         text = "ZIP-ROM importieren",
                                         isPrimary = true,
@@ -582,29 +727,81 @@ fun MainTvApp() {
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
-                                items(sortedItems, key = { it.id }) { rom ->
+                                gridItems(filteredAndSorted, key = { it.id }) { rom ->
                                     val latestSave = remember(rom.id, savesRefreshTick) {
-                                        saveManager.getLatestSlot(rom.id)
+                                        saveManager.getLatestSlot(rom.id, rom.sha256)
+                                    }
+                                    val latestThumb = remember(latestSave?.thumbnailPath) {
+                                        saveManager.loadThumbnailBitmap(latestSave?.thumbnailPath)
                                     }
 
                                     Column(
                                         modifier = Modifier
                                             .background(TvColors.Card, RoundedCornerShape(16.dp))
                                             .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
-                                            .padding(16.dp),
+                                            .padding(14.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        // Cover Preview (shows real save-state screenshot if present, otherwise clean cartridge banner)
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(82.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(
+                                                    Brush.linearGradient(
+                                                        listOf(Color(0xFF1F1620), Color(0xFF121A26))
+                                                    )
+                                                ),
+                                            contentAlignment = Alignment.BottomStart
+                                        ) {
+                                            if (latestThumb != null) {
+                                                Image(
+                                                    bitmap = latestThumb.asImageBitmap(),
+                                                    contentDescription = rom.title,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(
+                                                            Brush.verticalGradient(
+                                                                listOf(Color.Transparent, Color(0xB00B0D11))
+                                                            )
+                                                        )
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = rom.mapperName,
+                                                    color = Color(0xFFE2E8F0),
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                if (rom.hasBattery) {
+                                                    Text(text = "SRAM", color = TvColors.NeonCyan, fontSize = 10.sp)
+                                                }
+                                            }
+                                        }
+
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                             Text(
                                                 text = rom.title,
                                                 color = Color.White,
-                                                fontSize = 17.sp,
+                                                fontSize = 16.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = "${rom.mapperName} · ${(rom.sizeBytes / 1024).coerceAtLeast(1)} KB",
+                                                text = "${(rom.sizeBytes / 1024).coerceAtLeast(1)} KB · ${formatPlayTime(rom.totalPlayTimeMs)}",
                                                 color = TvColors.TextSecondary,
                                                 fontSize = 12.sp
                                             )
@@ -615,55 +812,34 @@ fun MainTvApp() {
                                                     "Kein Spielstand gespeichert"
                                                 },
                                                 color = if (latestSave != null) TvColors.Success else TvColors.TextMuted,
-                                                fontSize = 11.sp
-                                            )
-                                        }
-
-                                        if (latestSave != null) {
-                                            TvActionButton(
-                                                text = "Fortsetzen (${latestSave.label})",
-                                                isPrimary = true,
-                                                fontSizeSp = 13,
-                                                onClick = {
-                                                    scope.launch {
-                                                        romDao.markPlayed(rom.id, System.currentTimeMillis())
-                                                        activeAutoLoadSlot = latestSave.slot
-                                                        activeRom = rom
-                                                    }
-                                                },
-                                                modifier = Modifier.fillMaxWidth()
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
 
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             TvActionButton(
-                                                text = if (latestSave != null) "Neu" else "Starten",
-                                                isPrimary = latestSave == null,
-                                                fontSizeSp = 13,
-                                                onClick = {
-                                                    scope.launch {
-                                                        romDao.markPlayed(rom.id, System.currentTimeMillis())
-                                                        activeAutoLoadSlot = null
-                                                        activeRom = rom
-                                                    }
-                                                },
+                                                text = if (latestSave != null) "Fortsetzen" else "Starten",
+                                                isPrimary = true,
+                                                fontSizeSp = 12,
+                                                onClick = { startRom(rom, latestSave?.slot) },
                                                 modifier = Modifier.weight(1f)
+                                            )
+                                            TvActionButton(
+                                                text = "Info",
+                                                fontSizeSp = 12,
+                                                onClick = { selectedDetailRomId = rom.id }
                                             )
                                             TvActionButton(
                                                 text = if (rom.isFavorite) "★" else "☆",
                                                 isActive = rom.isFavorite,
-                                                fontSizeSp = 14,
+                                                fontSizeSp = 13,
                                                 onClick = {
                                                     scope.launch {
                                                         romDao.setFavorite(rom.id, !rom.isFavorite)
                                                     }
                                                 }
-                                            )
-                                            TvActionButton(
-                                                text = "✕",
-                                                isDanger = true,
-                                                fontSizeSp = 13,
-                                                onClick = { pendingDeleteRom = rom }
                                             )
                                         }
                                     }
@@ -674,7 +850,7 @@ fun MainTvApp() {
                 }
 
                 TvMenuSection.IMPORT -> {
-                    val quickDirs = remember { importer.getQuickStartDirectories() }
+                    val quickDirs = remember(browserRefreshTick) { importer.getQuickStartDirectories() }
                     val browserEntries = remember(currentBrowserDir, browserRefreshTick, storageGranted) {
                         importer.listDirectory(currentBrowserDir)
                     }
@@ -708,14 +884,14 @@ fun MainTvApp() {
                                 )
                             }
                             TvActionButton(
-                                text = "System-Dialog (optional)",
+                                text = "System-Dialog (SAF)",
                                 fontSizeSp = 13,
                                 onClick = { launchSafeSystemPicker() }
                             )
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            quickDirs.take(3).forEach { (label, dir) ->
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(quickDirs, key = { it.second.absolutePath }) { (label, dir) ->
                                 TvActionButton(
                                     text = label,
                                     isActive = currentBrowserDir.absolutePath == dir.absolutePath,
@@ -757,6 +933,13 @@ fun MainTvApp() {
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                    if (s.invalidNames.isNotEmpty()) {
+                                        Text(
+                                            text = s.invalidNames.take(3).joinToString(" · "),
+                                            color = TvColors.TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                     s.errorMessage?.let { err ->
                                         Text(text = err, color = TvColors.Danger, fontSize = 12.sp)
                                     }
@@ -805,7 +988,7 @@ fun MainTvApp() {
                                 item(key = "__empty__") {
                                     Text(
                                         text = if (!storageGranted) {
-                                            "Kein Zugriff auf diesen Ordner. Klicke oben auf „Speicherzugriff erlauben“, um ZIP-Dateien aus Downloads anzuzeigen."
+                                            "Kein Zugriff auf diesen Ordner. Klicke oben auf „Speicherzugriff erlauben“, um ZIP-Dateien aus Downloads oder USB anzuzeigen."
                                         } else {
                                             "Keine Ordner oder .zip/.nes-Dateien in diesem Verzeichnis gefunden."
                                         },
@@ -852,7 +1035,7 @@ fun MainTvApp() {
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         Text(
                             text = "Einstellungen",
@@ -861,16 +1044,8 @@ fun MainTvApp() {
                             fontWeight = FontWeight.Bold
                         )
 
-                        // Video Settings Card
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(TvColors.Card, RoundedCornerShape(16.dp))
-                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(text = "Bildformat & Filter", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                        TvSectionCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(text = "Bildformat & Filter (1080p / 4K)", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TvScalingMode.entries.forEach { mode ->
                                     TvActionButton(
@@ -891,52 +1066,84 @@ fun MainTvApp() {
                                     )
                                 }
                             }
-                        }
-
-                        // Audio & Auto-Save Card
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(TvColors.Card, RoundedCornerShape(16.dp))
-                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(text = "Audio & Spielstände", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TvActionButton(
-                                    text = if (settings.audioEnabled) "Audio: Ein" else "Audio: Stumm",
-                                    isActive = settings.audioEnabled,
-                                    onClick = { scope.launch { settingsRepo.update { it.copy(audioEnabled = !it.audioEnabled) } } }
+                                    text = if (settings.showFps) "FPS-Zähler: Ein" else "FPS-Zähler: Aus",
+                                    isActive = settings.showFps,
+                                    fontSizeSp = 13,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(showFps = !it.showFps) } } }
                                 )
                                 TvActionButton(
-                                    text = if (settings.autoSaveOnExit) "Auto-Save beim Beenden: Ein" else "Auto-Save beim Beenden: Aus",
-                                    isActive = settings.autoSaveOnExit,
-                                    onClick = { scope.launch { settingsRepo.update { it.copy(autoSaveOnExit = !it.autoSaveOnExit) } } }
+                                    text = if (settings.showControlsHint) "Steuerungs-Hinweis: Ein" else "Steuerungs-Hinweis: Aus",
+                                    isActive = settings.showControlsHint,
+                                    fontSizeSp = 13,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(showControlsHint = !it.showControlsHint) } } }
                                 )
                             }
                         }
 
-                        // Controller & Remote Remapping Card
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(TvColors.Card, RoundedCornerShape(16.dp))
-                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
+                        TvSectionCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(text = "Audio & Spielstände", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvActionButton(
+                                    text = if (settings.audioEnabled) "Audio: Ein" else "Audio: Stumm",
+                                    isActive = settings.audioEnabled,
+                                    fontSizeSp = 13,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(audioEnabled = !it.audioEnabled) } } }
+                                )
+                                TvActionButton(
+                                    text = if (settings.lowLatencyAudio) "Niedrige Audio-Latenz: Ein" else "Niedrige Audio-Latenz: Aus",
+                                    isActive = settings.lowLatencyAudio,
+                                    fontSizeSp = 13,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(lowLatencyAudio = !it.lowLatencyAudio) } } }
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvActionButton(
+                                    text = if (settings.autoSaveOnExit) "Auto-Save beim Beenden: Ein" else "Auto-Save beim Beenden: Aus",
+                                    isActive = settings.autoSaveOnExit,
+                                    fontSizeSp = 13,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(autoSaveOnExit = !it.autoSaveOnExit) } } }
+                                )
+                                TvActionButton(
+                                    text = if (settings.autoLoadLatest) "Auto-Load beim Start: Ein" else "Auto-Load beim Start: Aus",
+                                    isActive = settings.autoLoadLatest,
+                                    fontSizeSp = 13,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(autoLoadLatest = !it.autoLoadLatest) } } }
+                                )
+                            }
+                        }
+
+                        TvSectionCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                text = "Tastenbelegung (Fernbedienung & Controller)",
+                                text = "Controller, Hot-Plug & Tastenbelegung",
                                 color = Color.White,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Fernbedienung: D-Pad · OK=A · Zurückspulen=B · Play/Pause=Start · Menü/Zurück=Pause  |  Gamepad: L1=Quick-Save · R1=Quick-Load",
-                                color = TvColors.TextSecondary,
+                                text = if (connectedControllers.isNotEmpty()) {
+                                    "Verbunden: " + connectedControllers.joinToString(" · ") { "${it.kind} (${it.name})" }
+                                } else {
+                                    "Kein externes Gamepad erkannt – Bluetooth- oder USB-Controller einfach verbinden (Hot-Plug aktiv)."
+                                },
+                                color = if (connectedControllers.isNotEmpty()) TvColors.Success else TvColors.TextSecondary,
                                 fontSize = 12.sp
                             )
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(text = "Analogstick-Deadzone", color = TvColors.TextSecondary, fontSize = 12.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(0.25f, 0.35f, 0.45f, 0.60f).forEach { dz ->
+                                        TvActionButton(
+                                            text = "${(dz * 100).toInt()} %",
+                                            isActive = kotlin.math.abs(settings.axisDeadzone - dz) < 0.04f,
+                                            fontSizeSp = 12,
+                                            onClick = { scope.launch { settingsRepo.update { it.copy(axisDeadzone = dz) } } }
+                                        )
+                                    }
+                                }
+                            }
 
                             capturingTarget?.let { target ->
                                 Text(
@@ -981,6 +1188,7 @@ fun MainTvApp() {
                                     scope.launch {
                                         settingsRepo.update {
                                             it.copy(
+                                                axisDeadzone = 0.45f,
                                                 keyA = KeyEvent.KEYCODE_BUTTON_A,
                                                 keyB = KeyEvent.KEYCODE_BUTTON_B,
                                                 keyStart = KeyEvent.KEYCODE_BUTTON_START,
@@ -1013,14 +1221,7 @@ fun MainTvApp() {
                             fontSize = 14.sp
                         )
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(TvColors.Card, RoundedCornerShape(16.dp))
-                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
+                        TvSectionCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "App-Aktualisierung (über APK)",
                                 color = Color.White,
@@ -1094,7 +1295,7 @@ fun MainTvApp() {
                             if (isDownloadingUpdate) {
                                 Text(
                                     text = "Download-Fortschritt: $downloadProgress %",
-                                    color = Color(0xFF60A5FA),
+                                    color = TvColors.NeonCyan,
                                     fontSize = 14.sp
                                 )
                             }
@@ -1104,14 +1305,7 @@ fun MainTvApp() {
                             }
                         }
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(TvColors.Card, RoundedCornerShape(16.dp))
-                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        TvSectionCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "System & Rechtliches",
                                 color = Color.White,
@@ -1128,6 +1322,161 @@ fun MainTvApp() {
                                 color = TvColors.TextMuted,
                                 fontSize = 12.sp
                             )
+                        }
+                    }
+                }
+            }
+
+            // Game Details & Per-Game Video Settings Overlay
+            val detailRom = selectedDetailRomId?.let { id -> allRoms.find { it.id == id } }
+            detailRom?.let { rom ->
+                val detailSlots = remember(rom.id, savesRefreshTick) {
+                    saveManager.listSlots(rom.id, rom.sha256)
+                }
+                val closeFocus = remember(rom.id) { FocusRequester() }
+                LaunchedEffect(rom.id) {
+                    delay(60)
+                    runCatching { closeFocus.requestFocus() }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xE00B0D11)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth(0.86f)
+                            .background(TvColors.Card, RoundedCornerShape(20.dp))
+                            .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(20.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(text = rom.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                                Text(text = rom.fileName, color = TvColors.TextMuted, fontSize = 12.sp)
+                            }
+                            TvActionButton(
+                                text = "Schließen",
+                                modifier = Modifier.focusRequester(closeFocus),
+                                onClick = { selectedDetailRomId = null }
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TvInfoRow("Mapper:", "${rom.mapperName} (#${rom.mapperId})")
+                                TvInfoRow("Header:", if (rom.isNes2) "NES 2.0" else "iNES 1.0")
+                                TvInfoRow("Mirroring:", rom.mirroring)
+                                TvInfoRow(
+                                    "Battery RAM:",
+                                    if (rom.hasBattery) "Ja" else "Nein",
+                                    if (rom.hasBattery) TvColors.NeonCyan else TvColors.TextSecondary
+                                )
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TvInfoRow("PRG / CHR:", "${if (rom.prgBytes > 0) "${rom.prgBytes / 1024} KB" else "–"} / ${if (rom.chrBytes > 0) "${rom.chrBytes / 1024} KB" else "CHR-RAM"}")
+                                TvInfoRow("Spielzeit:", formatPlayTime(rom.totalPlayTimeMs))
+                                TvInfoRow("Starts:", "${rom.playCount}×")
+                                TvInfoRow("Zuletzt:", formatDateShort(rom.lastPlayedAt))
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val latest = detailSlots.filter { it.exists && it.isCompatible }.maxByOrNull { it.savedAtMillis }
+                            if (latest != null) {
+                                TvActionButton(
+                                    text = "Fortsetzen (${latest.label})",
+                                    isPrimary = true,
+                                    onClick = { startRom(rom, latest.slot) }
+                                )
+                            }
+                            TvActionButton(
+                                text = "Neu starten",
+                                isPrimary = latest == null,
+                                onClick = { startRom(rom, null) }
+                            )
+                            TvActionButton(
+                                text = if (rom.isFavorite) "★ Favorit" else "☆ Als Favorit",
+                                isActive = rom.isFavorite,
+                                onClick = { scope.launch { romDao.setFavorite(rom.id, !rom.isFavorite) } }
+                            )
+                            TvActionButton(
+                                text = "Löschen",
+                                isDanger = true,
+                                onClick = {
+                                    selectedDetailRomId = null
+                                    pendingDeleteRom = rom
+                                }
+                            )
+                        }
+
+                        // Per-game video overrides
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(text = "Spielspezifisches Bildformat", color = TvColors.TextSecondary, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TvActionButton(
+                                    text = "Global",
+                                    isActive = rom.overrideScaling == null,
+                                    fontSizeSp = 11,
+                                    onClick = {
+                                        scope.launch { romDao.updateGameOverrides(rom.id, null, rom.overrideFilter) }
+                                    }
+                                )
+                                TvScalingMode.entries.forEach { mode ->
+                                    TvActionButton(
+                                        text = mode.label,
+                                        isActive = rom.overrideScaling == mode.name,
+                                        fontSizeSp = 11,
+                                        onClick = {
+                                            scope.launch { romDao.updateGameOverrides(rom.id, mode.name, rom.overrideFilter) }
+                                        }
+                                    )
+                                }
+                            }
+                            Text(text = "Spielspezifischer Filter", color = TvColors.TextSecondary, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TvActionButton(
+                                    text = "Global",
+                                    isActive = rom.overrideFilter == null,
+                                    fontSizeSp = 11,
+                                    onClick = {
+                                        scope.launch { romDao.updateGameOverrides(rom.id, rom.overrideScaling, null) }
+                                    }
+                                )
+                                TvVideoFilter.entries.forEach { filter ->
+                                    TvActionButton(
+                                        text = filter.label,
+                                        isActive = rom.overrideFilter == filter.name,
+                                        fontSizeSp = 11,
+                                        onClick = {
+                                            scope.launch { romDao.updateGameOverrides(rom.id, rom.overrideScaling, filter.name) }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Saved slot list
+                        val occupied = detailSlots.filter { it.exists }
+                        if (occupied.isNotEmpty()) {
+                            Text(text = "Gespeicherte Spielstände (${occupied.size})", color = TvColors.TextSecondary, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                occupied.forEach { slot ->
+                                    TvActionButton(
+                                        text = "${slot.label} · ${slot.formattedTime}",
+                                        fontSizeSp = 11,
+                                        onClick = { startRom(rom, slot.slot) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }

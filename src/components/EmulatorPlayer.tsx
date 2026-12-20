@@ -52,6 +52,7 @@ export const EmulatorPlayer: React.FC<EmulatorPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<NesEmulatorEngine | null>(null);
+  const exitingRef = useRef(false);
 
   const [paused, setPaused] = useState(false);
   const [fps, setFps] = useState(60);
@@ -150,6 +151,7 @@ export const EmulatorPlayer: React.FC<EmulatorPlayerProps> = ({
           savedAt: Date.now(),
           thumbnail,
           stateJson,
+          romHash: rom.hash,
         };
         await putSaveState(record);
         await refreshSaveStates();
@@ -160,13 +162,17 @@ export const EmulatorPlayer: React.FC<EmulatorPlayerProps> = ({
         if (!silent) showToast('Speichern fehlgeschlagen');
       }
     },
-    [rom.id, refreshSaveStates, showToast]
+    [rom.id, rom.hash, refreshSaveStates, showToast]
   );
 
   const performLoadSlot = useCallback(
     (record: SaveStateRecord) => {
       const engine = engineRef.current;
       if (!engine) return;
+      if (record.romHash && record.romHash !== rom.hash) {
+        showToast('Spielstand gehört zu einer anderen ROM-Version');
+        return;
+      }
       try {
         engine.loadState(record.stateJson);
         setPaused(false);
@@ -176,10 +182,11 @@ export const EmulatorPlayer: React.FC<EmulatorPlayerProps> = ({
         showToast('Spielstand konnte nicht geladen werden');
       }
     },
-    [showToast]
+    [rom.hash, showToast]
   );
 
   const togglePause = useCallback(() => {
+    if (exitingRef.current) return;
     setPaused((prev) => {
       const next = !prev;
       engineRef.current?.setPaused(next);
@@ -188,6 +195,8 @@ export const EmulatorPlayer: React.FC<EmulatorPlayerProps> = ({
   }, []);
 
   const handleExit = useCallback(async () => {
+    if (exitingRef.current) return;
+    exitingRef.current = true;
     if (settings.autoSaveOnExit) {
       await performSaveSlot(0, true);
     }

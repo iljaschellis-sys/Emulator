@@ -174,7 +174,7 @@ object AppUpdater {
         }
     }
 
-    private fun compareVersions(a: String, b: String): Int {
+    internal fun compareVersions(a: String, b: String): Int {
         val partsA = a.split(".").map { it.toIntOrNull() ?: 0 }
         val partsB = b.split(".").map { it.toIntOrNull() ?: 0 }
         val len = maxOf(partsA.size, partsB.size)

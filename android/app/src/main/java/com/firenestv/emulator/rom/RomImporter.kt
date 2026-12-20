@@ -8,18 +8,164 @@ import com.firenestv.emulator.data.RomDao
 import com.firenestv.emulator.data.RomEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.PushbackInputStream
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 data class InesHeader(
     val mapperId: Int,
     val mapperName: String,
-    val prgBanks: Int,
-    val chrBanks: Int
+    val prgBytes: Int,
+    val chrBytes: Int,
+    val isChrRam: Boolean,
+    val mirroring: String,
+    val hasBattery: Boolean,
+    val hasTrainer: Boolean,
+    val isNes2: Boolean
 )
+
+/**
+ * Pure Kotlin iNES 1.0 & NES 2.0 header parser and validator.
+ * Kept Android-free so it can run directly in fast JVM unit tests.
+ */
+object InesHeaderParser {
+    private val MAPPER_NAMES = mapOf(
+        0 to "NROM",
+        1 to "MMC1 (SxROM)",
+        2 to "UxROM",
+        3 to "CNROM",
+        4 to "MMC3 (TxROM)",
+        5 to "MMC5 (ExROM)",
+        7 to "AxROM",
+        9 to "MMC2 (PxROM)",
+        10 to "MMC4 (FxROM)",
+        11 to "Color Dreams",
+        13 to "CPROM",
+        16 to "Bandai FCG",
+        19 to "Namco 163",
+        21 to "VRC4",
+        23 to "VRC2/VRC4",
+        24 to "VRC6",
+        26 to "VRC6b",
+        34 to "BNROM / NINA-001",
+        66 to "GxROM",
+        69 to "Sunsoft FME-7",
+        71 to "Camerica",
+        85 to "VRC7",
+        118 to "TxSROM",
+        119 to "TQROM",
+        140 to "Jaleco JF-11",
+        206 to "Namco 118"
+    )
+
+    fun looksLikeZip(headerBytes: ByteArray, length: Int = headerBytes.size): Boolean {
+        return length >= 4 &&
+            headerBytes[0] == 0x50.toByte() &&
+            headerBytes[1] == 0x4B.toByte() &&
+            (headerBytes[2] == 0x03.toByte() || headerBytes[2] == 0x05.toByte())
+    }
+
+    fun looksLikeInes(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        return length >= 16 &&
+            bytes[0] == 0x4E.toByte() &&
+            bytes[1] == 0x45.toByte() &&
+            bytes[2] == 0x53.toByte() &&
+            bytes[3] == 0x1A.toByte()
+    }
+
+    /**
+     * Parses iNES 1.0 and NES 2.0 headers and validates that the file is not truncated.
+     */
+    fun parse(bytes: ByteArray): InesHeader? {
+        if (!looksLikeInes(bytes)) return null
+
+        val prgLsb = bytes[4].toInt() and 0xFF
+        val chrLsb = bytes[5].toInt() and 0xFF
+        val flags6 = bytes[6].toInt() and 0xFF
+        val flags7 = bytes[7].toInt() and 0xFF
+        val flags8 = bytes[8].toInt() and 0xFF
+        val flags9 = bytes[9].toInt() and 0xFF
+
+        val isNes2 = (flags7 and 0x0C) == 0x08
+
+        val mapperId: Int = if (isNes2) {
+            ((flags8 and 0x0F) shl 8) or (flags7 and 0xF0) or ((flags6 ushr 4) and 0x0F)
+        } else {
+            (flags7 and 0xF0) or ((flags6 ushr 4) and 0x0F)
+        }
+
+        val prgBytes: Int
+        val chrBytes: Int
+
+        if (isNes2) {
+            val prgMsb = flags9 and 0x0F
+            val chrMsb = (flags9 ushr 4) and 0x0F
+            prgBytes = if (prgMsb == 0x0F) {
+                val exp = (prgLsb ushr 2) and 0x3F
+                val mul = ((prgLsb and 0x03) * 2) + 1
+                if (exp > 22) return null
+                (1 shl exp) * mul
+            } else {
+                ((prgMsb shl 8) or prgLsb) * 16 * 1024
+            }
+            chrBytes = if (chrMsb == 0x0F) {
+                val exp = (chrLsb ushr 2) and 0x3F
+                val mul = ((chrLsb and 0x03) * 2) + 1
+                if (exp > 22) return null
+                (1 shl exp) * mul
+            } else {
+                ((chrMsb shl 8) or chrLsb) * 8 * 1024
+            }
+        } else {
+            prgBytes = prgLsb * 16 * 1024
+            chrBytes = chrLsb * 8 * 1024
+        }
+
+        if (prgBytes <= 0) return null
+
+        val hasTrainer = (flags6 and 0x04) != 0
+        val hasBattery = (flags6 and 0x02) != 0
+        val mirroring = when {
+            (flags6 and 0x08) != 0 -> "Vier-Screen"
+            (flags6 and 0x01) != 0 -> "Vertikal"
+            else -> "Horizontal"
+        }
+
+        // Reject severely truncated / corrupt ROM files
+        val expectedMinSize = 16L + (if (hasTrainer) 512L else 0L) + prgBytes.toLong() + chrBytes.toLong()
+        if (bytes.size.toLong() < expectedMinSize) return null
+
+        val mapperName = MAPPER_NAMES[mapperId] ?: "Mapper $mapperId"
+
+        return InesHeader(
+            mapperId = mapperId,
+            mapperName = mapperName,
+            prgBytes = prgBytes,
+            chrBytes = chrBytes,
+            isChrRam = chrBytes == 0,
+            mirroring = mirroring,
+            hasBattery = hasBattery,
+            hasTrainer = hasTrainer,
+            isNes2 = isNes2
+        )
+    }
+
+    fun cleanTitle(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        return base
+            .replace(Regex("\\.nes$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\[[^]]*]"), "")
+            .replace(Regex("\\([^)]*\\)"), "")
+            .replace(Regex("[_-]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifEmpty { "NES Spiel" }
+    }
+}
 
 data class RomImportSummary(
     val importedCount: Int,
@@ -50,19 +196,48 @@ class RomImporter(
 
     fun getQuickStartDirectories(): List<Pair<String, File>> {
         val result = mutableListOf<Pair<String, File>>()
-        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if (downloads != null) {
-            result.add("Downloads (Downloader-App)" to downloads)
+        val seenPaths = mutableSetOf<String>()
+
+        fun addIfNew(label: String, dir: File?) {
+            if (dir != null && seenPaths.add(dir.absolutePath)) {
+                result.add(label to dir)
+            }
         }
+
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        addIfNew("Downloads", downloads)
+
         val externalRoot = Environment.getExternalStorageDirectory()
         if (externalRoot != null) {
             val nesDir = File(externalRoot, "NES")
             val romsDir = File(externalRoot, "ROMs")
-            if (nesDir.exists() && nesDir.isDirectory) result.add("Ordner: /NES" to nesDir)
-            if (romsDir.exists() && romsDir.isDirectory) result.add("Ordner: /ROMs" to romsDir)
-            result.add("Interner Speicher" to externalRoot)
+            if (nesDir.exists() && nesDir.isDirectory) addIfNew("/NES", nesDir)
+            if (romsDir.exists() && romsDir.isDirectory) addIfNew("/ROMs", romsDir)
+            addIfNew("Intern", externalRoot)
         }
-        result.add("App-ROM-Ordner" to appExternalImportDir)
+
+        // Safely detect mounted USB / SD-Card storage volumes on Fire TV Cube / OTG hubs
+        runCatching {
+            val storageRoot = File("/storage")
+            storageRoot.listFiles()?.forEach { child ->
+                if (child.isDirectory &&
+                    child.name != "self" &&
+                    child.name != "emulated" &&
+                    child.canRead()
+                ) {
+                    addIfNew("USB (${child.name.take(8)})", child)
+                }
+            }
+        }
+
+        // Include app-specific external directories on secondary volumes if present
+        runCatching {
+            context.getExternalFilesDirs(null).drop(1).filterNotNull().forEachIndexed { idx, dir ->
+                addIfNew("USB-App ${idx + 1}", dir)
+            }
+        }
+
+        addIfNew("App-ROMs", appExternalImportDir)
         return result
     }
 
@@ -159,6 +334,10 @@ class RomImporter(
         }
     }
 
+    /**
+     * Streams ZIP archives entry-by-entry instead of loading the entire ZIP into RAM,
+     * keeping peak memory usage low on Fire TV Stick Lite (1 GB RAM).
+     */
     private suspend fun importFromStream(
         displayName: String,
         stream: InputStream,
@@ -168,39 +347,48 @@ class RomImporter(
         val duplicates = mutableListOf<String>()
         val invalid = mutableListOf<String>()
 
-        // Read into memory safely up to 64 MB so we can detect ZIP/iNES by magic bytes even if extension is missing
-        val allBytes = readSafely(stream, maxBytes = 64 * 1024 * 1024)
-            ?: return RomImportSummary(
+        val pushback = PushbackInputStream(BufferedInputStream(stream, 16 * 1024), 16)
+        val header = ByteArray(16)
+        val headerRead = readUpTo(pushback, header)
+        if (headerRead <= 0) {
+            return RomImportSummary(
                 importedCount = 0,
                 duplicateNames = emptyList(),
-                invalidNames = listOf("$displayName (Datei zu groß, max. 64 MB)")
+                invalidNames = listOf("$displayName (Datei ist leer)")
             )
+        }
+        pushback.unread(header, 0, headerRead)
 
         val lower = displayName.lowercase()
-        val isZip = lower.endsWith(".zip") || looksLikeZip(allBytes)
-        val isNes = lower.endsWith(".nes") || looksLikeInes(allBytes)
+        val isZip = InesHeaderParser.looksLikeZip(header, headerRead) || lower.endsWith(".zip")
+        val isNes = InesHeaderParser.looksLikeInes(header, headerRead) || lower.endsWith(".nes")
 
         when {
             isZip -> {
                 var foundAnyNes = false
                 try {
-                    ZipInputStream(ByteArrayInputStream(allBytes)).use { zis ->
+                    ZipInputStream(pushback).use { zis ->
                         var entry = zis.nextEntry
-                        while (entry != null) {
+                        var entriesVisited = 0
+                        while (entry != null && entriesVisited < 1000) {
+                            entriesVisited++
                             val name = entry.name
-                            if (!entry.isDirectory &&
+                            // Ignore directories, macOS metadata, and zip-slip paths
+                            val safeEntry = !entry.isDirectory &&
                                 !name.startsWith("__MACOSX/") &&
+                                !name.contains("..") &&
                                 name.lowercase().endsWith(".nes")
-                            ) {
+
+                            if (safeEntry) {
                                 foundAnyNes = true
                                 val entryBytes = readSafely(zis, maxBytes = 16 * 1024 * 1024)
                                 if (entryBytes == null) {
-                                    invalid.add("$name (ROM zu groß)")
+                                    invalid.add("$name (ROM zu groß, max. 16 MB)")
                                 } else {
                                     when (val res = processNesBytes(name, entryBytes, displayName, existingHashes)) {
                                         is ProcessResult.Imported -> imported++
                                         is ProcessResult.Duplicate -> duplicates.add(res.title)
-                                        is ProcessResult.Invalid -> invalid.add("$name (ungültiger iNES-Header)")
+                                        is ProcessResult.Invalid -> invalid.add("$name (${res.reason})")
                                     }
                                 }
                             }
@@ -223,10 +411,15 @@ class RomImporter(
             }
 
             isNes -> {
-                when (val res = processNesBytes(displayName, allBytes, null, existingHashes)) {
-                    is ProcessResult.Imported -> imported++
-                    is ProcessResult.Duplicate -> duplicates.add(res.title)
-                    is ProcessResult.Invalid -> invalid.add("$displayName (ungültiger iNES-Header)")
+                val allBytes = readSafely(pushback, maxBytes = 16 * 1024 * 1024)
+                if (allBytes == null) {
+                    invalid.add("$displayName (ROM zu groß, max. 16 MB)")
+                } else {
+                    when (val res = processNesBytes(displayName, allBytes, null, existingHashes)) {
+                        is ProcessResult.Imported -> imported++
+                        is ProcessResult.Duplicate -> duplicates.add(res.title)
+                        is ProcessResult.Invalid -> invalid.add("$displayName (${res.reason})")
+                    }
                 }
             }
 
@@ -236,8 +429,18 @@ class RomImporter(
         return RomImportSummary(imported, duplicates, invalid)
     }
 
+    private fun readUpTo(input: InputStream, buffer: ByteArray): Int {
+        var offset = 0
+        while (offset < buffer.size) {
+            val read = input.read(buffer, offset, buffer.size - offset)
+            if (read <= 0) break
+            offset += read
+        }
+        return offset
+    }
+
     private fun readSafely(input: InputStream, maxBytes: Int): ByteArray? {
-        val out = java.io.ByteArrayOutputStream()
+        val out = ByteArrayOutputStream()
         val buffer = ByteArray(16 * 1024)
         var total = 0
         while (true) {
@@ -250,25 +453,10 @@ class RomImporter(
         return out.toByteArray()
     }
 
-    private fun looksLikeZip(bytes: ByteArray): Boolean {
-        return bytes.size >= 4 &&
-            bytes[0] == 0x50.toByte() &&
-            bytes[1] == 0x4B.toByte() &&
-            (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte())
-    }
-
-    private fun looksLikeInes(bytes: ByteArray): Boolean {
-        return bytes.size >= 16 &&
-            bytes[0] == 0x4E.toByte() &&
-            bytes[1] == 0x45.toByte() &&
-            bytes[2] == 0x53.toByte() &&
-            bytes[3] == 0x1A.toByte()
-    }
-
     private sealed class ProcessResult {
         data object Imported : ProcessResult()
         data class Duplicate(val title: String) : ProcessResult()
-        data object Invalid : ProcessResult()
+        data class Invalid(val reason: String) : ProcessResult()
     }
 
     private suspend fun processNesBytes(
@@ -277,9 +465,14 @@ class RomImporter(
         sourceArchive: String?,
         existingHashes: MutableSet<String>
     ): ProcessResult {
-        val header = parseInesHeader(bytes) ?: return ProcessResult.Invalid
+        if (!InesHeaderParser.looksLikeInes(bytes)) {
+            return ProcessResult.Invalid("kein gültiges iNES/NES-2.0-Header-Format")
+        }
+        val header = InesHeaderParser.parse(bytes)
+            ?: return ProcessResult.Invalid("beschädigtes oder unvollständiges NES-ROM")
+
         val hash = sha256Hex(bytes)
-        val cleanTitle = cleanTitle(rawName)
+        val cleanTitle = InesHeaderParser.cleanTitle(rawName)
 
         if (!existingHashes.add(hash)) {
             return ProcessResult.Duplicate(cleanTitle)
@@ -287,58 +480,37 @@ class RomImporter(
 
         val id = "rom_${hash.take(16)}"
         val targetFile = File(romDir, "$id.nes")
-        targetFile.writeBytes(bytes)
+        val tmpFile = File(romDir, "$id.nes.tmp")
+        tmpFile.writeBytes(bytes)
+        if (!tmpFile.renameTo(targetFile)) {
+            targetFile.writeBytes(bytes)
+            tmpFile.delete()
+        }
 
         val entity = RomEntity(
             id = id,
             title = cleanTitle,
-            fileName = rawName.substringAfterLast('/'),
+            fileName = rawName.substringAfterLast('/').substringAfterLast('\\'),
             localPath = targetFile.absolutePath,
             sha256 = hash,
             sizeBytes = bytes.size.toLong(),
             mapperId = header.mapperId,
             mapperName = header.mapperName,
             sourceArchive = sourceArchive,
-            addedAt = System.currentTimeMillis()
+            addedAt = System.currentTimeMillis(),
+            prgBytes = header.prgBytes,
+            chrBytes = header.chrBytes,
+            mirroring = header.mirroring,
+            hasBattery = header.hasBattery,
+            isNes2 = header.isNes2
         )
         romDao.insert(entity)
         return ProcessResult.Imported
     }
 
-    private fun parseInesHeader(bytes: ByteArray): InesHeader? {
-        if (!looksLikeInes(bytes)) return null
-        val prgBanks = bytes[4].toInt() and 0xFF
-        val chrBanks = bytes[5].toInt() and 0xFF
-        if (prgBanks == 0) return null
-
-        val flags6 = bytes[6].toInt() and 0xFF
-        val flags7 = bytes[7].toInt() and 0xFF
-        val mapperId = (flags7 and 0xF0) or ((flags6 ushr 4) and 0x0F)
-        val mapperName = when (mapperId) {
-            0 -> "NROM"
-            1 -> "MMC1"
-            2 -> "UxROM"
-            3 -> "CNROM"
-            4 -> "MMC3"
-            7 -> "AxROM"
-            else -> "Mapper $mapperId"
-        }
-        return InesHeader(mapperId, mapperName, prgBanks, chrBanks)
-    }
-
     private fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    private fun cleanTitle(name: String): String {
-        return name.substringAfterLast('/')
-            .replace(Regex("\\.nes$", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\[[^]]*]"), "")
-            .replace(Regex("\\([^)]*\\)"), "")
-            .replace(Regex("[_-]+"), " ")
-            .trim()
-            .ifEmpty { "NES Spiel" }
     }
 
     private fun resolveDisplayName(uri: Uri): String {

@@ -87,14 +87,14 @@ jobs:
             echo "Kein Keystore-Secret gesetzt – nutze Standard-Debug-Signierung."
           fi
 
-      - name: Kotlin kompilieren & Debug + Release APK erstellen
+      - name: Unit-Tests, Kotlin-Kompilierung & Debug + Release APK erstellen
         working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle assembleDebug assembleRelease \
+          gradle testDebugUnitTest assembleDebug assembleRelease \
             -PVERSION_NAME="${{ steps.version.outputs.name }}" \
             -PVERSION_CODE="${{ steps.version.outputs.code }}" \
             --no-daemon \
