@@ -3,6 +3,7 @@ package com.firenestv.emulator.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Environment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -15,6 +16,13 @@ data class SaveSlotMeta(
     val savedAtMillis: Long,
     val romSha256: String?,
     val sizeBytes: Long
+)
+
+data class BackupSummary(
+    val filesProcessed: Int,
+    val backupDirPath: String,
+    val writable: Boolean,
+    val errorMessage: String? = null
 )
 
 /**
@@ -70,7 +78,8 @@ data class SaveSlotInfo(
     val sizeBytes: Long,
     val hasBackup: Boolean = false,
     val thumbnailPath: String? = null,
-    val isCompatible: Boolean = true
+    val isCompatible: Boolean = true,
+    val storedExternally: Boolean = false
 ) {
     val label: String get() = if (slot == 0) "Auto-Save" else "Slot $slot"
 
@@ -84,62 +93,130 @@ data class SaveSlotInfo(
 
 data class LoadedSaveState(
     val bytes: ByteArray,
-    val recoveredFromBackup: Boolean
+    val recoveredFromBackup: Boolean,
+    val restoredFromExternal: Boolean = false
 )
 
 /**
- * Manages persistent NES save states (Auto-Save + 4 manual slots) on internal app storage.
- * Features:
- * - Atomic temp-write + rename
- * - Automatic .bak backup before overwriting any existing slot
- * - Automatic recovery from .bak if primary state is missing/corrupt
- * - ROM SHA-256 compatibility guard
- * - Optional PNG preview thumbnail per slot
+ * Manages persistent NES save states (Auto-Save + 4 manual slots).
+ *
+ * APK-UPDATE & REINSTALL PROTECTION:
+ * Every save state is stored internally (`filesDir/saves/<romId>/`) AND automatically mirrored
+ * to public local storage (`Documents/FireNES-TV/Saves/<romId>/`) whenever storage access is granted.
+ * Even if the user uninstalls FireNES TV to install a freshly signed APK update, all save states
+ * and thumbnails survive in `Documents/FireNES-TV/Saves` and are automatically restored on demand.
  */
 class SaveStateManager(private val context: Context) {
     private val slotRange = 0..4
 
-    private fun dirForRom(romId: String): File {
-        return File(context.filesDir, "saves/$romId").apply { mkdirs() }
+    private val internalRoot: File by lazy {
+        File(context.filesDir, "saves").apply { mkdirs() }
     }
 
-    private fun stateFile(romId: String, slot: Int): File =
-        File(dirForRom(romId), "slot_$slot.state")
+    val persistentExternalRoot: File by lazy {
+        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            ?: Environment.getExternalStorageDirectory()
+        File(docs, "FireNES-TV/Saves")
+    }
 
-    private fun backupFile(romId: String, slot: Int): File =
-        File(dirForRom(romId), "slot_$slot.state.bak")
+    fun isExternalBackupWritable(): Boolean {
+        return runCatching {
+            if (!persistentExternalRoot.exists()) {
+                persistentExternalRoot.mkdirs()
+            }
+            if (!persistentExternalRoot.isDirectory) return@runCatching false
+            val probe = File(persistentExternalRoot, ".write_test")
+            probe.writeText("ok")
+            val ok = probe.exists()
+            probe.delete()
+            ok
+        }.getOrDefault(false)
+    }
 
-    private fun metaFile(romId: String, slot: Int): File =
-        File(dirForRom(romId), "slot_$slot.meta")
+    private fun internalDirForRom(romId: String): File =
+        File(internalRoot, romId).apply { mkdirs() }
 
-    private fun thumbFile(romId: String, slot: Int): File =
-        File(dirForRom(romId), "slot_$slot.png")
+    private fun externalDirForRom(romId: String): File =
+        File(persistentExternalRoot, romId)
+
+    private fun stateFile(dir: File, slot: Int): File = File(dir, "slot_$slot.state")
+    private fun backupFile(dir: File, slot: Int): File = File(dir, "slot_$slot.state.bak")
+    private fun metaFile(dir: File, slot: Int): File = File(dir, "slot_$slot.meta")
+    private fun thumbFile(dir: File, slot: Int): File = File(dir, "slot_$slot.png")
+
+    private fun copySlotFiles(srcDir: File, dstDir: File, slot: Int): Boolean {
+        return runCatching {
+            val srcState = stateFile(srcDir, slot)
+            if (!srcState.exists() || srcState.length() <= 0L) return@runCatching false
+            dstDir.mkdirs()
+            val tmp = File(dstDir, "slot_$slot.state.tmp")
+            srcState.copyTo(tmp, overwrite = true)
+            val dstState = stateFile(dstDir, slot)
+            if (!tmp.renameTo(dstState)) {
+                tmp.copyTo(dstState, overwrite = true)
+                tmp.delete()
+            }
+            val srcMeta = metaFile(srcDir, slot)
+            if (srcMeta.exists()) {
+                runCatching { srcMeta.copyTo(metaFile(dstDir, slot), overwrite = true) }
+            }
+            val srcThumb = thumbFile(srcDir, slot)
+            if (srcThumb.exists() && srcThumb.length() > 0L) {
+                runCatching { srcThumb.copyTo(thumbFile(dstDir, slot), overwrite = true) }
+            }
+            true
+        }.getOrDefault(false)
+    }
 
     fun listSlots(romId: String, expectedRomSha256: String? = null): List<SaveSlotInfo> {
+        val intDir = internalDirForRom(romId)
+        val extDir = externalDirForRom(romId)
+
         return slotRange.map { slot ->
-            val file = stateFile(romId, slot)
-            val bak = backupFile(romId, slot)
-            val hasBak = bak.exists() && bak.length() > 0L
+            val intState = stateFile(intDir, slot)
+            val intBak = backupFile(intDir, slot)
+            val extState = stateFile(extDir, slot)
+
+            val hasInt = intState.exists() && intState.length() > 0L
+            val hasBak = intBak.exists() && intBak.length() > 0L
+            val hasExt = runCatching { extState.exists() && extState.length() > 0L }.getOrDefault(false)
+
+            // Automatically restore slot from persistent external storage if internal copy is missing
+            if (!hasInt && !hasBak && hasExt) {
+                copySlotFiles(extDir, intDir, slot)
+            }
+
+            val finalInt = stateFile(intDir, slot)
             val activeFile = when {
-                file.exists() && file.length() > 0L -> file
-                hasBak -> bak
+                finalInt.exists() && finalInt.length() > 0L -> finalInt
+                hasBak -> intBak
+                hasExt -> extState
                 else -> null
             }
 
             if (activeFile != null) {
                 val metaRaw = runCatching {
-                    metaFile(romId, slot).takeIf { it.exists() }?.readText()
+                    val mInt = metaFile(intDir, slot)
+                    val mExt = metaFile(extDir, slot)
+                    when {
+                        mInt.exists() -> mInt.readText()
+                        mExt.exists() -> mExt.readText()
+                        else -> null
+                    }
                 }.getOrNull()
                 val meta = SaveSlotMetaCodec.decode(metaRaw)
-                val thumb = thumbFile(romId, slot)
+                val thumb = thumbFile(intDir, slot).takeIf { it.exists() && it.length() > 0L }
+                    ?: thumbFile(extDir, slot).takeIf { it.exists() && it.length() > 0L }
+
                 SaveSlotInfo(
                     slot = slot,
                     exists = true,
                     savedAtMillis = meta?.savedAtMillis ?: activeFile.lastModified(),
                     sizeBytes = activeFile.length(),
                     hasBackup = hasBak,
-                    thumbnailPath = thumb.takeIf { it.exists() && it.length() > 0L }?.absolutePath,
-                    isCompatible = SaveSlotMetaCodec.isCompatible(meta, expectedRomSha256)
+                    thumbnailPath = thumb?.absolutePath,
+                    isCompatible = SaveSlotMetaCodec.isCompatible(meta, expectedRomSha256),
+                    storedExternally = hasExt
                 )
             } else {
                 SaveSlotInfo(
@@ -147,7 +224,8 @@ class SaveStateManager(private val context: Context) {
                     exists = false,
                     savedAtMillis = 0L,
                     sizeBytes = 0L,
-                    hasBackup = false
+                    hasBackup = false,
+                    storedExternally = false
                 )
             }
         }
@@ -169,19 +247,17 @@ class SaveStateManager(private val context: Context) {
         runCatching {
             check(bytes.isNotEmpty()) { "Leerer Spielstand wird nicht geschrieben" }
             val now = System.currentTimeMillis()
-            val dir = dirForRom(romId)
-            val target = stateFile(romId, slot)
-            val backup = backupFile(romId, slot)
-            val tmp = File(dir, "slot_$slot.state.tmp")
+            val intDir = internalDirForRom(romId)
+            val target = stateFile(intDir, slot)
+            val backup = backupFile(intDir, slot)
+            val tmp = File(intDir, "slot_$slot.state.tmp")
 
             // Write new data atomically to temp file first
             tmp.writeBytes(bytes)
 
             // Preserve previous valid save state as .bak before overwriting
             if (target.exists() && target.length() > 0L) {
-                runCatching {
-                    target.copyTo(backup, overwrite = true)
-                }
+                runCatching { target.copyTo(backup, overwrite = true) }
             }
 
             if (!tmp.renameTo(target)) {
@@ -194,13 +270,13 @@ class SaveStateManager(private val context: Context) {
                 romSha256 = romSha256,
                 sizeBytes = target.length()
             )
-            metaFile(romId, slot).writeText(SaveSlotMetaCodec.encode(meta))
+            metaFile(intDir, slot).writeText(SaveSlotMetaCodec.encode(meta))
 
             var thumbPath: String? = null
             if (thumbnail != null && !thumbnail.isRecycled) {
                 runCatching {
-                    val tf = thumbFile(romId, slot)
-                    val tmpThumb = File(dir, "slot_$slot.png.tmp")
+                    val tf = thumbFile(intDir, slot)
+                    val tmpThumb = File(intDir, "slot_$slot.png.tmp")
                     FileOutputStream(tmpThumb).use { out ->
                         thumbnail.compress(Bitmap.CompressFormat.PNG, 90, out)
                     }
@@ -211,11 +287,16 @@ class SaveStateManager(private val context: Context) {
                     thumbPath = tf.absolutePath
                 }
             } else {
-                val existingThumb = thumbFile(romId, slot)
+                val existingThumb = thumbFile(intDir, slot)
                 if (existingThumb.exists() && existingThumb.length() > 0L) {
                     thumbPath = existingThumb.absolutePath
                 }
             }
+
+            // Mirror automatically to persistent external folder so APK updates/reinstalls keep saves!
+            val mirrored = runCatching {
+                copySlotFiles(intDir, externalDirForRom(romId), slot)
+            }.getOrDefault(false)
 
             SaveSlotInfo(
                 slot = slot,
@@ -224,7 +305,8 @@ class SaveStateManager(private val context: Context) {
                 sizeBytes = target.length(),
                 hasBackup = backup.exists() && backup.length() > 0L,
                 thumbnailPath = thumbPath,
-                isCompatible = true
+                isCompatible = true,
+                storedExternally = mirrored
             )
         }
     }
@@ -235,15 +317,23 @@ class SaveStateManager(private val context: Context) {
         expectedRomSha256: String? = null
     ): Result<LoadedSaveState> = withContext(Dispatchers.IO) {
         runCatching {
+            val intDir = internalDirForRom(romId)
+            val extDir = externalDirForRom(romId)
+
             val metaRaw = runCatching {
-                metaFile(romId, slot).takeIf { it.exists() }?.readText()
+                when {
+                    metaFile(intDir, slot).exists() -> metaFile(intDir, slot).readText()
+                    metaFile(extDir, slot).exists() -> metaFile(extDir, slot).readText()
+                    else -> null
+                }
             }.getOrNull()
             val meta = SaveSlotMetaCodec.decode(metaRaw)
             if (!SaveSlotMetaCodec.isCompatible(meta, expectedRomSha256)) {
                 error("Spielstand gehört zu einer anderen ROM-Version")
             }
 
-            val primary = stateFile(romId, slot)
+            // 1. Primary internal copy
+            val primary = stateFile(intDir, slot)
             if (primary.exists() && primary.length() > 0L) {
                 val bytes = runCatching { primary.readBytes() }.getOrNull()
                 if (bytes != null && bytes.isNotEmpty()) {
@@ -251,7 +341,22 @@ class SaveStateManager(private val context: Context) {
                 }
             }
 
-            val backup = backupFile(romId, slot)
+            // 2. Persistent external copy (survives APK reinstall!)
+            val external = stateFile(extDir, slot)
+            if (runCatching { external.exists() && external.length() > 0L }.getOrDefault(false)) {
+                val bytes = runCatching { external.readBytes() }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    copySlotFiles(extDir, intDir, slot)
+                    return@runCatching LoadedSaveState(
+                        bytes = bytes,
+                        recoveredFromBackup = false,
+                        restoredFromExternal = true
+                    )
+                }
+            }
+
+            // 3. Internal .bak recovery copy
+            val backup = backupFile(intDir, slot)
             if (backup.exists() && backup.length() > 0L) {
                 val bytes = backup.readBytes()
                 if (bytes.isNotEmpty()) {
@@ -263,6 +368,62 @@ class SaveStateManager(private val context: Context) {
         }
     }
 
+    /**
+     * Copies all internal save states to Documents/FireNES-TV/Saves (1-click backup).
+     */
+    suspend fun backupAllToExternal(): BackupSummary = withContext(Dispatchers.IO) {
+        if (!isExternalBackupWritable()) {
+            return@withContext BackupSummary(
+                filesProcessed = 0,
+                backupDirPath = persistentExternalRoot.absolutePath,
+                writable = false,
+                errorMessage = "Kein Schreibzugriff. Bitte unter „ZIP-ROM importieren“ → „Speicherzugriff erlauben“ aktivieren."
+            )
+        }
+        var count = 0
+        runCatching {
+            internalRoot.listFiles()?.filter { it.isDirectory }?.forEach { romDir ->
+                val extDir = externalDirForRom(romDir.name)
+                for (slot in slotRange) {
+                    if (copySlotFiles(romDir, extDir, slot)) count++
+                }
+            }
+        }
+        BackupSummary(
+            filesProcessed = count,
+            backupDirPath = persistentExternalRoot.absolutePath,
+            writable = true
+        )
+    }
+
+    /**
+     * Restores all save states from Documents/FireNES-TV/Saves into internal storage (after APK reinstall).
+     */
+    suspend fun restoreAllFromExternal(): BackupSummary = withContext(Dispatchers.IO) {
+        if (!persistentExternalRoot.exists() || !persistentExternalRoot.canRead()) {
+            return@withContext BackupSummary(
+                filesProcessed = 0,
+                backupDirPath = persistentExternalRoot.absolutePath,
+                writable = false,
+                errorMessage = "Kein Backup-Ordner lesbar. Prüfe den Speicherzugriff."
+            )
+        }
+        var count = 0
+        runCatching {
+            persistentExternalRoot.listFiles()?.filter { it.isDirectory }?.forEach { romDir ->
+                val intDir = internalDirForRom(romDir.name)
+                for (slot in slotRange) {
+                    if (copySlotFiles(romDir, intDir, slot)) count++
+                }
+            }
+        }
+        BackupSummary(
+            filesProcessed = count,
+            backupDirPath = persistentExternalRoot.absolutePath,
+            writable = true
+        )
+    }
+
     fun loadThumbnailBitmap(path: String?): Bitmap? {
         if (path.isNullOrBlank()) return null
         return runCatching {
@@ -272,14 +433,22 @@ class SaveStateManager(private val context: Context) {
     }
 
     fun deleteSlot(romId: String, slot: Int): Boolean {
-        val okState = runCatching { stateFile(romId, slot).delete() }.getOrDefault(false)
-        runCatching { backupFile(romId, slot).delete() }
-        runCatching { metaFile(romId, slot).delete() }
-        runCatching { thumbFile(romId, slot).delete() }
+        val intDir = internalDirForRom(romId)
+        val extDir = externalDirForRom(romId)
+        val okState = runCatching { stateFile(intDir, slot).delete() }.getOrDefault(false)
+        runCatching { backupFile(intDir, slot).delete() }
+        runCatching { metaFile(intDir, slot).delete() }
+        runCatching { thumbFile(intDir, slot).delete() }
+        runCatching { stateFile(extDir, slot).delete() }
+        runCatching { metaFile(extDir, slot).delete() }
+        runCatching { thumbFile(extDir, slot).delete() }
         return okState
     }
 
-    fun deleteAllForRom(romId: String) {
-        runCatching { dirForRom(romId).deleteRecursively() }
+    fun deleteAllForRom(romId: String, keepExternalBackup: Boolean = true) {
+        runCatching { internalDirForRom(romId).deleteRecursively() }
+        if (!keepExternalBackup) {
+            runCatching { externalDirForRom(romId).deleteRecursively() }
+        }
     }
 }

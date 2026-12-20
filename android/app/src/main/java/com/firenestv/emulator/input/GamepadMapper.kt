@@ -13,8 +13,83 @@ import kotlinx.coroutines.flow.asStateFlow
 data class ConnectedControllerInfo(
     val id: Int,
     val name: String,
-    val kind: String
+    val kind: String,
+    val playerSlot: Int = 0 // 0 = Spieler 1, 1 = Spieler 2, -1 = nicht zugewiesen
 )
+
+/**
+ * Pure Kotlin 2-player controller slot assigner.
+ * Routes external gamepad deviceIds cleanly to Libretro port 0 (P1) and port 1 (P2),
+ * supports swapping P1/P2, and handles Fire TV Remote fallback to P1.
+ */
+class PlayerSlotAssigner {
+    private var slot0DeviceId: Int? = null
+    private var slot1DeviceId: Int? = null
+
+    fun syncDevices(deviceIds: List<Int>) {
+        val active = deviceIds.toSet()
+        if (slot0DeviceId != null && slot0DeviceId !in active) slot0DeviceId = null
+        if (slot1DeviceId != null && slot1DeviceId !in active) slot1DeviceId = null
+
+        for (id in deviceIds) {
+            if (id == slot0DeviceId || id == slot1DeviceId) continue
+            if (slot0DeviceId == null) {
+                slot0DeviceId = id
+            } else if (slot1DeviceId == null) {
+                slot1DeviceId = id
+            }
+        }
+    }
+
+    /**
+     * Returns Libretro player port: 0 for Spieler 1, 1 for Spieler 2.
+     * Non-gamepad devices (e.g. Fire TV Remote) default to Spieler 1 (port 0).
+     */
+    fun portForDevice(deviceId: Int, isExternalGamepad: Boolean): Int {
+        if (deviceId == slot0DeviceId) return 0
+        if (deviceId == slot1DeviceId) return 1
+        if (!isExternalGamepad) return 0
+
+        // Dynamically assign newly seen gamepad during gameplay
+        if (slot0DeviceId == null) {
+            slot0DeviceId = deviceId
+            return 0
+        }
+        if (slot1DeviceId == null) {
+            slot1DeviceId = deviceId
+            return 1
+        }
+        return 0
+    }
+
+    fun assignedSlotOf(deviceId: Int): Int = when (deviceId) {
+        slot0DeviceId -> 0
+        slot1DeviceId -> 1
+        else -> -1
+    }
+
+    fun onDeviceRemoved(deviceId: Int): Int? {
+        return when (deviceId) {
+            slot0DeviceId -> {
+                slot0DeviceId = null
+                0
+            }
+            slot1DeviceId -> {
+                slot1DeviceId = null
+                1
+            }
+            else -> null
+        }
+    }
+
+    fun swapPlayers() {
+        val prev0 = slot0DeviceId
+        slot0DeviceId = slot1DeviceId
+        slot1DeviceId = prev0
+    }
+
+    fun assignments(): Pair<Int?, Int?> = slot0DeviceId to slot1DeviceId
+}
 
 /**
  * Global input bridge between MainActivity and the currently active Compose screen.
@@ -32,7 +107,9 @@ object EmulatorInputBridge {
     var onCaptureKey: ((Int) -> Boolean)? = null
 
     @Volatile
-    var onControllerDisconnected: ((Int) -> Unit)? = null
+    var onControllerDisconnected: ((deviceId: Int, freedPort: Int?) -> Unit)? = null
+
+    val playerAssigner = PlayerSlotAssigner()
 
     private val _connectedControllers = MutableStateFlow<List<ConnectedControllerInfo>>(emptyList())
     val connectedControllers: StateFlow<List<ConnectedControllerInfo>> = _connectedControllers.asStateFlow()
@@ -40,10 +117,18 @@ object EmulatorInputBridge {
     fun updateControllers(list: List<ConnectedControllerInfo>) {
         _connectedControllers.value = list
     }
+
+    fun swapPlayers() {
+        playerAssigner.swapPlayers()
+        _connectedControllers.value = _connectedControllers.value.map { ctrl ->
+            ctrl.copy(playerSlot = playerAssigner.assignedSlotOf(ctrl.id))
+        }
+    }
 }
 
 /**
- * Observes hot-plugged Bluetooth / USB / Xbox / PlayStation gamepads in real time.
+ * Observes hot-plugged Bluetooth / USB / Xbox / PlayStation gamepads in real time
+ * and keeps Spieler 1 / Spieler 2 port assignments synchronized.
  */
 class ControllerMonitor(context: Context) {
     private val inputManager = context.getSystemService(Context.INPUT_SERVICE) as? InputManager
@@ -51,7 +136,8 @@ class ControllerMonitor(context: Context) {
     private val listener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = refresh()
         override fun onInputDeviceRemoved(deviceId: Int) {
-            EmulatorInputBridge.onControllerDisconnected?.invoke(deviceId)
+            val freedPort = EmulatorInputBridge.playerAssigner.onDeviceRemoved(deviceId)
+            EmulatorInputBridge.onControllerDisconnected?.invoke(deviceId, freedPort)
             refresh()
         }
         override fun onInputDeviceChanged(deviceId: Int) = refresh()
@@ -68,7 +154,7 @@ class ControllerMonitor(context: Context) {
 
     fun refresh() {
         val mgr = inputManager ?: return
-        val detected = runCatching {
+        val devices = runCatching {
             mgr.inputDeviceIds
                 .mapNotNull { id -> mgr.getInputDevice(id) }
                 .filter { device ->
@@ -79,14 +165,19 @@ class ControllerMonitor(context: Context) {
                                 (device.sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                             )
                 }
-                .map { device ->
-                    ConnectedControllerInfo(
-                        id = device.id,
-                        name = device.name?.trim().orEmpty().ifEmpty { "Gamepad #${device.id}" },
-                        kind = classifyController(device.name.orEmpty())
-                    )
-                }
         }.getOrDefault(emptyList())
+
+        EmulatorInputBridge.playerAssigner.syncDevices(devices.map { it.id })
+
+        val detected = devices.map { device ->
+            ConnectedControllerInfo(
+                id = device.id,
+                name = device.name?.trim().orEmpty().ifEmpty { "Gamepad #${device.id}" },
+                kind = classifyController(device.name.orEmpty()),
+                playerSlot = EmulatorInputBridge.playerAssigner.assignedSlotOf(device.id)
+            )
+        }.sortedBy { if (it.playerSlot >= 0) it.playerSlot else 99 }
+
         EmulatorInputBridge.updateControllers(detected)
     }
 
@@ -156,6 +247,11 @@ object GamepadMapper {
     )
 
     fun isDirectional(retroKeyCode: Int): Boolean = retroKeyCode in DIRECTIONAL_KEYCODES
+
+    fun isExternalGamepadSource(source: Int): Boolean {
+        return (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+    }
 
     fun mapToRetroKeyCode(keyCode: Int, settings: TvEmulatorSettings): Int? {
         // Explicit user remappings always take highest priority

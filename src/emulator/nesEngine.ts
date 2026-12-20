@@ -144,6 +144,7 @@ export class NesEmulatorEngine {
   private fpsTimestamp = 0;
   private callbacks: NesEngineCallbacks;
   private gamepadPressed = new Set<NesButtonName>();
+  private gamepadPressedP2 = new Set<NesButtonName>();
   private keyPressed = new Set<NesButtonName>();
   private keyMapping: KeyMapping;
   private gamepadMapping: GamepadMapping;
@@ -292,6 +293,7 @@ export class NesEmulatorEngine {
     this.audio.stop();
     this.keyPressed.clear();
     this.gamepadPressed.clear();
+    this.gamepadPressedP2.clear();
   }
 
   private renderFrame(frameBuffer: number[] | Uint32Array) {
@@ -303,27 +305,13 @@ export class NesEmulatorEngine {
     this.ctx2d.putImageData(this.imageData, 0, 0);
   }
 
-  private pollGamepad() {
-    if (!navigator.getGamepads) return;
-    const pads = navigator.getGamepads();
-    let activePad: Gamepad | null = null;
-    for (const p of pads) {
-      if (p && p.connected) {
-        activePad = p;
-        break;
-      }
-    }
-
-    this.callbacks.onGamepadStatus?.(activePad ? activePad.id : null);
-    if (!activePad || this.paused) return;
-
-    const axisX = activePad.axes[0] ?? 0;
-    const axisY = activePad.axes[1] ?? 0;
+  private syncPadState(pad: Gamepad, playerNum: 1 | 2, pressedSet: Set<NesButtonName>) {
+    const axisX = pad.axes[0] ?? 0;
+    const axisY = pad.axes[1] ?? 0;
 
     const isBtnDown = (btn: NesButtonName): boolean => {
       const idx = this.gamepadMapping[btn];
-      const pressedButton = activePad?.buttons[idx]?.pressed ?? false;
-      if (pressedButton) return true;
+      if (pad.buttons[idx]?.pressed) return true;
       if (btn === 'LEFT' && axisX < -0.45) return true;
       if (btn === 'RIGHT' && axisX > 0.45) return true;
       if (btn === 'UP' && axisY < -0.45) return true;
@@ -333,16 +321,48 @@ export class NesEmulatorEngine {
 
     for (const btn of Object.keys(BUTTON_CODE_MAP) as NesButtonName[]) {
       const down = isBtnDown(btn);
-      const wasDown = this.gamepadPressed.has(btn);
+      const wasDown = pressedSet.has(btn);
       if (down && !wasDown) {
-        this.gamepadPressed.add(btn);
-        this.nes.buttonDown(1, BUTTON_CODE_MAP[btn]);
+        pressedSet.add(btn);
+        this.nes.buttonDown(playerNum, BUTTON_CODE_MAP[btn]);
       } else if (!down && wasDown) {
-        this.gamepadPressed.delete(btn);
+        pressedSet.delete(btn);
+        if (playerNum === 2 || !this.keyPressed.has(btn)) {
+          this.nes.buttonUp(playerNum, BUTTON_CODE_MAP[btn]);
+        }
+      }
+    }
+  }
+
+  private pollGamepad() {
+    if (!navigator.getGamepads) return;
+    const connected = Array.from(navigator.getGamepads()).filter(
+      (p): p is Gamepad => Boolean(p && p.connected)
+    );
+    const pad1 = connected[0] ?? null;
+    const pad2 = connected[1] ?? null;
+
+    this.callbacks.onGamepadStatus?.(pad1 ? pad1.id : null);
+    if (this.paused) return;
+
+    if (pad1) {
+      this.syncPadState(pad1, 1, this.gamepadPressed);
+    } else if (this.gamepadPressed.size > 0) {
+      for (const btn of this.gamepadPressed) {
         if (!this.keyPressed.has(btn)) {
           this.nes.buttonUp(1, BUTTON_CODE_MAP[btn]);
         }
       }
+      this.gamepadPressed.clear();
+    }
+
+    if (pad2) {
+      this.syncPadState(pad2, 2, this.gamepadPressedP2);
+    } else if (this.gamepadPressedP2.size > 0) {
+      for (const btn of this.gamepadPressedP2) {
+        this.nes.buttonUp(2, BUTTON_CODE_MAP[btn]);
+      }
+      this.gamepadPressedP2.clear();
     }
   }
 

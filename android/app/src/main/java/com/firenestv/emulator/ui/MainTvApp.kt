@@ -145,6 +145,8 @@ fun MainTvApp() {
     var importStatusText by remember { mutableStateOf<String?>(null) }
     var isImporting by remember { mutableStateOf(false) }
     var capturingTarget by remember { mutableStateOf<RemapTarget?>(null) }
+    var backupStatusText by remember { mutableStateOf<String?>(null) }
+    var isBackingUp by remember { mutableStateOf(false) }
 
     // In-App GitHub Release Updater state
     var updateInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -438,19 +440,26 @@ fun MainTvApp() {
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val controllerSummary = connectedControllers.firstOrNull()
+                val p1Ctrl = connectedControllers.firstOrNull { it.playerSlot == 0 }
+                val p2Ctrl = connectedControllers.firstOrNull { it.playerSlot == 1 }
                 Text(
-                    text = if (controllerSummary != null) {
-                        "● ${controllerSummary.kind}: ${controllerSummary.name}"
-                    } else {
-                        "Fernbedienung aktiv"
-                    },
-                    color = if (controllerSummary != null) TvColors.Success else Color.White,
+                    text = if (p1Ctrl != null) "● P1: ${p1Ctrl.kind}" else "Fernbedienung (P1)",
+                    color = if (p1Ctrl != null) TvColors.Success else Color.White,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (p2Ctrl != null) {
+                    Text(
+                        text = "● P2: ${p2Ctrl.kind}",
+                        color = TvColors.NeonCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(text = "D-Pad · OK · Zurück", color = TvColors.TextSecondary, fontSize = 11.sp)
                 Text(text = "Gamepad: L1 Save · R1 Load", color = TvColors.TextMuted, fontSize = 11.sp)
             }
@@ -866,7 +875,34 @@ fun MainTvApp() {
                             fontWeight = FontWeight.Bold
                         )
 
+                        val romFilesInFolder = remember(browserEntries) {
+                            browserEntries.count { !it.isDirectory }
+                        }
+
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (romFilesInFolder > 0) {
+                                TvActionButton(
+                                    text = if (isImporting) {
+                                        "Importiere…"
+                                    } else {
+                                        "Alle ZIP/NES im Ordner importieren ($romFilesInFolder)"
+                                    },
+                                    isPrimary = true,
+                                    fontSizeSp = 13,
+                                    onClick = {
+                                        if (isImporting) return@TvActionButton
+                                        scope.launch {
+                                            isImporting = true
+                                            importStatusText = "Starte Massenimport aus ${currentBrowserDir.name}…"
+                                            importSummary = importer.importAllInFolder(currentBrowserDir) { cur, total, name ->
+                                                importStatusText = "Importiere $cur / $total: $name…"
+                                            }
+                                            importStatusText = null
+                                            isImporting = false
+                                        }
+                                    }
+                                )
+                            }
                             TvActionButton(
                                 text = "Aktualisieren",
                                 fontSizeSp = 13,
@@ -878,7 +914,7 @@ fun MainTvApp() {
                             if (!storageGranted) {
                                 TvActionButton(
                                     text = "Speicherzugriff erlauben",
-                                    isPrimary = true,
+                                    isPrimary = romFilesInFolder == 0,
                                     fontSizeSp = 13,
                                     onClick = { requestStorageAccess() }
                                 )
@@ -1112,24 +1148,85 @@ fun MainTvApp() {
                                     onClick = { scope.launch { settingsRepo.update { it.copy(autoLoadLatest = !it.autoLoadLatest) } } }
                                 )
                             }
+                            Text(
+                                text = "Lokaler Backup-Ordner (bleibt bei APK-Updates & Neuinstallation erhalten): ${saveManager.persistentExternalRoot.absolutePath}",
+                                color = TvColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvActionButton(
+                                    text = if (isBackingUp) "Sichere…" else "Alle Spielstände lokal sichern",
+                                    isActive = true,
+                                    fontSizeSp = 12,
+                                    onClick = {
+                                        if (isBackingUp) return@TvActionButton
+                                        isBackingUp = true
+                                        backupStatusText = "Sichere Spielstände…"
+                                        scope.launch {
+                                            val res = saveManager.backupAllToExternal()
+                                            backupStatusText = res.errorMessage
+                                                ?: "✓ ${res.filesProcessed} Spielstände in FireNES-TV/Saves gesichert"
+                                            isBackingUp = false
+                                        }
+                                    }
+                                )
+                                TvActionButton(
+                                    text = "Aus lokalem Backup wiederherstellen",
+                                    fontSizeSp = 12,
+                                    onClick = {
+                                        if (isBackingUp) return@TvActionButton
+                                        isBackingUp = true
+                                        backupStatusText = "Stelle Spielstände wieder her…"
+                                        scope.launch {
+                                            val res = saveManager.restoreAllFromExternal()
+                                            backupStatusText = res.errorMessage
+                                                ?: "✓ ${res.filesProcessed} Spielstände wiederhergestellt"
+                                            savesRefreshTick++
+                                            isBackingUp = false
+                                        }
+                                    }
+                                )
+                            }
+                            backupStatusText?.let { msg ->
+                                Text(
+                                    text = msg,
+                                    color = if (msg.startsWith("✓")) TvColors.Success else TvColors.Warning,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
 
                         TvSectionCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                text = "Controller, Hot-Plug & Tastenbelegung",
+                                text = "2-Controller-Unterstützung, Hot-Plug & Tastenbelegung",
                                 color = Color.White,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
                                 text = if (connectedControllers.isNotEmpty()) {
-                                    "Verbunden: " + connectedControllers.joinToString(" · ") { "${it.kind} (${it.name})" }
+                                    "Verbunden: " + connectedControllers.joinToString(" · ") {
+                                        val role = when (it.playerSlot) {
+                                            0 -> "P1"
+                                            1 -> "P2"
+                                            else -> "Ersatz"
+                                        }
+                                        "$role: ${it.kind} (${it.name})"
+                                    }
                                 } else {
-                                    "Kein externes Gamepad erkannt – Bluetooth- oder USB-Controller einfach verbinden (Hot-Plug aktiv)."
+                                    "Kein externes Gamepad erkannt – verbinde bis zu 2 Bluetooth- oder USB-Controller (Hot-Plug aktiv)."
                                 },
                                 color = if (connectedControllers.isNotEmpty()) TvColors.Success else TvColors.TextSecondary,
                                 fontSize = 12.sp
                             )
+                            if (connectedControllers.size >= 2) {
+                                TvActionButton(
+                                    text = "Spieler 1 ⇄ Spieler 2 tauschen",
+                                    isActive = true,
+                                    fontSizeSp = 12,
+                                    onClick = { EmulatorInputBridge.swapPlayers() }
+                                )
+                            }
 
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(text = "Analogstick-Deadzone", color = TvColors.TextSecondary, fontSize = 12.sp)
@@ -1505,7 +1602,7 @@ fun MainTvApp() {
                     ) {
                         Text(text = "Spiel entfernen?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            text = "„${rom.title}“ und alle zugehörigen Spielstände werden aus der Bibliothek entfernt.",
+                            text = "„${rom.title}“ wird aus der Bibliothek entfernt. Lokale Backup-Spielstände in FireNES-TV/Saves bleiben für APK-Updates erhalten.",
                             color = TvColors.TextSecondary,
                             fontSize = 14.sp
                         )
@@ -1516,7 +1613,7 @@ fun MainTvApp() {
                                 onClick = {
                                     pendingDeleteRom = null
                                     scope.launch {
-                                        saveManager.deleteAllForRom(rom.id)
+                                        saveManager.deleteAllForRom(rom.id, keepExternalBackup = true)
                                         runCatching { File(rom.localPath).delete() }
                                         romDao.delete(rom)
                                         savesRefreshTick++

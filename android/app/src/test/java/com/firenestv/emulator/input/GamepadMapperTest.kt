@@ -65,4 +65,25 @@ class GamepadMapperTest {
         assertTrue(GamepadMapper.isQuickSaveTrigger(KeyEvent.KEYCODE_BUTTON_L1))
         assertTrue(GamepadMapper.isQuickLoadTrigger(KeyEvent.KEYCODE_BUTTON_R1))
     }
+
+    @Test
+    fun assignsTwoPlayersSwapsAndReleasesOnDisconnect() {
+        val assigner = PlayerSlotAssigner()
+        assigner.syncDevices(listOf(10, 20))
+
+        assertEquals(0, assigner.portForDevice(10, isExternalGamepad = true))
+        assertEquals(1, assigner.portForDevice(20, isExternalGamepad = true))
+        // Non-gamepad (Fire TV remote) always defaults to Spieler 1
+        assertEquals(0, assigner.portForDevice(99, isExternalGamepad = false))
+
+        assigner.swapPlayers()
+        assertEquals(1, assigner.portForDevice(10, isExternalGamepad = true))
+        assertEquals(0, assigner.portForDevice(20, isExternalGamepad = true))
+
+        val freed = assigner.onDeviceRemoved(10)
+        assertEquals(1, freed)
+        assertEquals(-1, assigner.assignedSlotOf(10))
+        // Newly connected pad takes freed P2 slot
+        assertEquals(1, assigner.portForDevice(30, isExternalGamepad = true))
+    }
 }

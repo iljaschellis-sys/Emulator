@@ -305,6 +305,70 @@ class RomImporter(
         }
     }
 
+    /**
+     * Fast batch import of ALL .zip and .nes files inside the given folder.
+     * Queries existing SHA-256 hashes only once and streams every archive sequentially
+     * to keep memory usage low on Fire TV Stick Lite.
+     */
+    suspend fun importAllInFolder(
+        dir: File,
+        onProgress: (current: Int, total: Int, fileName: String) -> Unit = { _, _, _ -> }
+    ): RomImportSummary = withContext(Dispatchers.IO) {
+        val candidates = runCatching {
+            dir.listFiles()
+                ?.filter {
+                    it.isFile && it.canRead() && (
+                        it.name.lowercase().endsWith(".zip") ||
+                            it.name.lowercase().endsWith(".nes")
+                        )
+                }
+                ?.sortedBy { it.name.lowercase() }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+
+        if (candidates.isEmpty()) {
+            return@withContext RomImportSummary(
+                importedCount = 0,
+                duplicateNames = emptyList(),
+                invalidNames = emptyList(),
+                errorMessage = "Keine .zip- oder .nes-Dateien in diesem Ordner gefunden."
+            )
+        }
+
+        val existingHashes = romDao.getAllHashes().toMutableSet()
+        var totalImported = 0
+        val totalDuplicates = mutableListOf<String>()
+        val totalInvalid = mutableListOf<String>()
+        var lastError: String? = null
+
+        candidates.forEachIndexed { idx, file ->
+            onProgress(idx + 1, candidates.size, file.name)
+            try {
+                file.inputStream().use { stream ->
+                    val res = importFromStream(
+                        displayName = file.name,
+                        stream = stream,
+                        existingHashes = existingHashes
+                    )
+                    totalImported += res.importedCount
+                    totalDuplicates.addAll(res.duplicateNames)
+                    totalInvalid.addAll(res.invalidNames)
+                    if (res.errorMessage != null) lastError = res.errorMessage
+                }
+            } catch (t: Throwable) {
+                totalInvalid.add("${file.name} (Lesefehler)")
+                lastError = t.localizedMessage
+            }
+        }
+
+        RomImportSummary(
+            importedCount = totalImported,
+            duplicateNames = totalDuplicates,
+            invalidNames = totalInvalid,
+            errorMessage = lastError
+        )
+    }
+
     suspend fun importUri(uri: Uri): RomImportSummary = withContext(Dispatchers.IO) {
         val displayName = resolveDisplayName(uri)
         try {

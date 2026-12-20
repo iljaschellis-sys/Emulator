@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -155,7 +156,10 @@ fun NesEmulatorScreen(
     val saveManager = remember(context) { SaveStateManager(context) }
 
     val retroLifecycleOwner = remember(rom.id) { ScopedRetroLifecycleOwner() }
-    val directionMerger = remember(rom.id) { DirectionalInputMerger() }
+    // Separate direction & button trackers for Spieler 1 (port 0) and Spieler 2 (port 1)
+    val directionMergers = remember(rom.id) { arrayOf(DirectionalInputMerger(), DirectionalInputMerger()) }
+    val heldNonDirKeys = remember(rom.id) { arrayOf(mutableSetOf<Int>(), mutableSetOf<Int>()) }
+    val connectedControllers by EmulatorInputBridge.connectedControllers.collectAsState()
 
     val effectiveScaling = rom.effectiveScaling(settings.scalingMode)
     val effectiveFilter = rom.effectiveFilter(settings.videoFilter)
@@ -168,7 +172,6 @@ fun NesEmulatorScreen(
     var toastIsError by remember { mutableStateOf(false) }
     var slots by remember(rom.id) { mutableStateOf(saveManager.listSlots(rom.id, rom.sha256)) }
     var pendingAutoLoad by remember(rom.id, autoLoadSlot) { mutableStateOf(autoLoadSlot) }
-    var pressedNonDirKeys by remember { mutableStateOf(setOf<Int>()) }
     var coreError by remember { mutableStateOf<String?>(null) }
     var hasAutoSavedOnExit by remember(rom.id) { mutableStateOf(false) }
     var isDestroyed by remember(rom.id) { mutableStateOf(false) }
@@ -239,15 +242,22 @@ fun NesEmulatorScreen(
         }
     }
 
-    fun releaseAllHeldInputs() {
+    fun releasePortInputs(port: Int) {
         val view = retroViewRef
-        val heldDirs = directionMerger.clearAll()
+        val safePort = port.coerceIn(0, 1)
+        val heldDirs = directionMergers[safePort].clearAll()
+        val heldBtns = heldNonDirKeys[safePort].toSet()
+        heldNonDirKeys[safePort].clear()
         if (view != null) {
-            (pressedNonDirKeys + heldDirs).forEach { code ->
-                runCatching { view.sendKeyEvent(KeyEvent.ACTION_UP, code, 0) }
+            (heldBtns + heldDirs).forEach { code ->
+                runCatching { view.sendKeyEvent(KeyEvent.ACTION_UP, code, safePort) }
             }
         }
-        pressedNonDirKeys = emptySet()
+    }
+
+    fun releaseAllHeldInputs() {
+        releasePortInputs(0)
+        releasePortInputs(1)
     }
 
     fun refreshSlots() {
@@ -327,7 +337,11 @@ fun NesEmulatorScreen(
                         resumeTimer()
                         view.frameSpeed = 1
                     }
-                    val suffix = if (loaded.recoveredFromBackup) " (Backup wiederhergestellt)" else ""
+                    val suffix = when {
+                        loaded.restoredFromExternal -> " (aus lokalem Backup wiederhergestellt)"
+                        loaded.recoveredFromBackup -> " (Backup wiederhergestellt)"
+                        else -> ""
+                    }
                     showToast("✓ $label geladen$suffix")
                 }.onFailure {
                     showToast("Spielstand konnte nicht geladen werden", isError = true)
@@ -459,9 +473,14 @@ fun NesEmulatorScreen(
             EmulatorInputBridge.onEmulatorMotionEvent = null
             EmulatorInputBridge.onControllerDisconnected = null
         } else {
-            EmulatorInputBridge.onControllerDisconnected = {
-                releaseAllHeldInputs()
-                showToast("Controller getrennt – Eingaben zurückgesetzt", isError = true)
+            EmulatorInputBridge.onControllerDisconnected = { _, freedPort ->
+                if (freedPort != null) {
+                    releasePortInputs(freedPort)
+                    showToast("Spieler ${freedPort + 1} Controller getrennt", isError = true)
+                } else {
+                    releaseAllHeldInputs()
+                    showToast("Controller getrennt – Eingaben zurückgesetzt", isError = true)
+                }
             }
 
             EmulatorInputBridge.onEmulatorKeyEvent = { event ->
@@ -486,29 +505,31 @@ fun NesEmulatorScreen(
                 } else {
                     val mapped = GamepadMapper.mapToRetroKeyCode(keyCode, settings)
                     if (mapped != null) {
+                        val port = EmulatorInputBridge.playerAssigner.portForDevice(
+                            deviceId = event.deviceId,
+                            isExternalGamepad = GamepadMapper.isExternalGamepadSource(event.source)
+                        ).coerceIn(0, 1)
                         val view = retroViewRef
                         if (view != null && !isDestroyed) {
                             if (GamepadMapper.isDirectional(mapped)) {
                                 if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
                                     val isDown = event.action == KeyEvent.ACTION_DOWN
-                                    val (shouldEmit, emitDown) = directionMerger.onKey(mapped, isDown)
+                                    val (shouldEmit, emitDown) = directionMergers[port].onKey(mapped, isDown)
                                     if (shouldEmit) {
                                         val act = if (emitDown) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
-                                        runCatching { view.sendKeyEvent(act, mapped, 0) }
+                                        runCatching { view.sendKeyEvent(act, mapped, port) }
                                     }
                                 }
                             } else {
                                 when (event.action) {
                                     KeyEvent.ACTION_DOWN -> {
-                                        if (event.repeatCount == 0 && !pressedNonDirKeys.contains(mapped)) {
-                                            pressedNonDirKeys = pressedNonDirKeys + mapped
-                                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_DOWN, mapped, 0) }
+                                        if (event.repeatCount == 0 && heldNonDirKeys[port].add(mapped)) {
+                                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_DOWN, mapped, port) }
                                         }
                                     }
                                     KeyEvent.ACTION_UP -> {
-                                        if (pressedNonDirKeys.contains(mapped)) {
-                                            pressedNonDirKeys = pressedNonDirKeys - mapped
-                                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_UP, mapped, 0) }
+                                        if (heldNonDirKeys[port].remove(mapped)) {
+                                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_UP, mapped, port) }
                                         }
                                     }
                                 }
@@ -525,16 +546,20 @@ fun NesEmulatorScreen(
                 if (paused || isDestroyed) {
                     false
                 } else {
+                    val port = EmulatorInputBridge.playerAssigner.portForDevice(
+                        deviceId = motionEvent.deviceId,
+                        isExternalGamepad = GamepadMapper.isExternalGamepadSource(motionEvent.source)
+                    ).coerceIn(0, 1)
                     val view = retroViewRef
                     val activeDirs = GamepadMapper.extractDirections(motionEvent, settings.axisDeadzone)
-                    val (newlyPressed, newlyReleased) = directionMerger.updateMotion(activeDirs)
+                    val (newlyPressed, newlyReleased) = directionMergers[port].updateMotion(activeDirs)
 
                     if (view != null) {
                         newlyReleased.forEach { dir ->
-                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_UP, dir, 0) }
+                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_UP, dir, port) }
                         }
                         newlyPressed.forEach { dir ->
-                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_DOWN, dir, 0) }
+                            runCatching { view.sendKeyEvent(KeyEvent.ACTION_DOWN, dir, port) }
                         }
                     }
                     newlyPressed.isNotEmpty() || newlyReleased.isNotEmpty() || activeDirs.isNotEmpty()
@@ -802,8 +827,33 @@ fun NesEmulatorScreen(
                         )
                     }
 
+                    if (connectedControllers.size >= 2) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val p1 = connectedControllers.firstOrNull { it.playerSlot == 0 }?.name ?: "–"
+                            val p2 = connectedControllers.firstOrNull { it.playerSlot == 1 }?.name ?: "–"
+                            Text(
+                                text = "P1: $p1  ·  P2: $p2",
+                                color = TvColors.Success,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TvActionButton(
+                                text = "P1 ⇄ P2 tauschen",
+                                fontSizeSp = 12,
+                                onClick = {
+                                    releaseAllHeldInputs()
+                                    EmulatorInputBridge.swapPlayers()
+                                    showToast("Spieler 1 und Spieler 2 getauscht")
+                                }
+                            )
+                        }
+                    }
+
                     Text(
-                        text = "Spielstände (Auto-Save & Slots 1–4 · inkl. automatischem .bak-Backup)",
+                        text = "Spielstände (Auto-Save & Slots 1–4 · lokal & APK-Update-sicher)",
                         color = Color(0xFFE2E8F0),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
@@ -854,6 +904,7 @@ fun NesEmulatorScreen(
                                         val statusText = when {
                                             !info.exists -> "Leer"
                                             !info.isCompatible -> "Andere ROM-Version"
+                                            info.storedExternally -> "${info.formattedTime} · Lokal gesichert"
                                             info.hasBackup -> "${info.formattedTime} · Backup geschützt"
                                             else -> "Belegt · ${info.formattedTime}"
                                         }
