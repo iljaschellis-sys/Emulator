@@ -75,8 +75,24 @@ jobs:
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
           echo "Build Version: ${VER} (Tag: ${TAG}, Code: ${CODE})"
 
+      - name: Optionale persistente Release-Signierung laden
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/release.jks" >> "$GITHUB_ENV"
+            echo "Persistenter Release-Keystore aktiviert."
+          else
+            echo "Kein Keystore-Secret gesetzt – nutze Standard-Debug-Signierung."
+          fi
+
       - name: Kotlin kompilieren & Debug + Release APK erstellen
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           gradle assembleDebug assembleRelease \
             -PVERSION_NAME="${{ steps.version.outputs.name }}" \

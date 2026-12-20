@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.Button
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
+import com.firenestv.emulator.BuildConfig
 import com.firenestv.emulator.data.AppDatabase
 import com.firenestv.emulator.data.RomEntity
 import com.firenestv.emulator.data.SaveStateManager
@@ -60,6 +61,8 @@ import com.firenestv.emulator.input.EmulatorInputBridge
 import com.firenestv.emulator.input.GamepadMapper
 import com.firenestv.emulator.rom.RomImportSummary
 import com.firenestv.emulator.rom.RomImporter
+import com.firenestv.emulator.update.AppUpdater
+import com.firenestv.emulator.update.ReleaseInfo
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -103,6 +106,13 @@ fun MainTvApp() {
     var importStatusText by remember { mutableStateOf<String?>(null) }
     var isImporting by remember { mutableStateOf(false) }
     var capturingTarget by remember { mutableStateOf<RemapTarget?>(null) }
+
+    // In-App GitHub Release Updater state
+    var updateInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf(0) }
 
     // Built-in Fire TV File Browser state (crash-free replacement for missing DocumentsUI on Fire OS)
     var currentBrowserDir by remember {
@@ -649,17 +659,110 @@ fun MainTvApp() {
                 }
 
                 TvMenuSection.ABOUT -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
                         Text(text = "Über FireNES TV", color = Color.White, fontSize = 28.sp)
+                        Text(
+                            text = "Installierte Version: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 15.sp
+                        )
+
+                        // In-App Update Card (GitHub Releases)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF141923), RoundedCornerShape(16.dp))
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(text = "App-Aktualisierung (über APK)", color = Color.White, fontSize = 19.sp)
+                            Text(
+                                text = "Prüft GitHub Releases (iljaschellis-sys/Emulator) auf eine neuere FireNES-TV-APK und startet die Installation direkt auf dem Fire TV.",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 14.sp
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(onClick = {
+                                    if (isCheckingUpdate || isDownloadingUpdate) return@Button
+                                    isCheckingUpdate = true
+                                    updateStatus = "Suche nach neuer Version auf GitHub…"
+                                    scope.launch {
+                                        val res = AppUpdater.checkForUpdate()
+                                        isCheckingUpdate = false
+                                        res.onSuccess { info ->
+                                            updateInfo = info
+                                            updateStatus = if (info.isNewer) {
+                                                "Neue Version verfügbar: ${info.tagName}"
+                                            } else {
+                                                "Du nutzt bereits die aktuelle Version (${info.tagName})."
+                                            }
+                                        }.onFailure { err ->
+                                            updateStatus = "Update-Prüfung fehlgeschlagen: ${err.localizedMessage ?: "Keine Verbindung"}"
+                                        }
+                                    }
+                                }) {
+                                    Text(if (isCheckingUpdate) "Prüfe…" else "Nach Update suchen")
+                                }
+
+                                val info = updateInfo
+                                if (info != null && info.isNewer && !isDownloadingUpdate) {
+                                    Button(onClick = {
+                                        if (!AppUpdater.canRequestPackageInstalls(context)) {
+                                            updateStatus = "Bitte erlaube „Unbekannte Apps installieren“ für FireNES TV und klicke danach erneut."
+                                            AppUpdater.openInstallPermissionSettings(context)
+                                            return@Button
+                                        }
+                                        isDownloadingUpdate = true
+                                        downloadProgress = 0
+                                        updateStatus = "Lade ${info.tagName} herunter…"
+                                        scope.launch {
+                                            val dl = AppUpdater.downloadApk(context, info.downloadUrl) { pct ->
+                                                downloadProgress = pct
+                                            }
+                                            isDownloadingUpdate = false
+                                            dl.onSuccess { apk ->
+                                                updateStatus = "Starte Installation von ${info.tagName}…"
+                                                AppUpdater.launchInstaller(context, apk).onFailure { err ->
+                                                    updateStatus = "Installer konnte nicht geöffnet werden: ${err.localizedMessage ?: "Fehler"}"
+                                                }
+                                            }.onFailure { err ->
+                                                updateStatus = "Download fehlgeschlagen: ${err.localizedMessage ?: "Fehler"}"
+                                            }
+                                        }
+                                    }) {
+                                        Text("Update ${info.tagName} installieren")
+                                    }
+                                }
+                            }
+
+                            if (isDownloadingUpdate) {
+                                Text(
+                                    text = "Download-Fortschritt: $downloadProgress %",
+                                    color = Color(0xFF60A5FA),
+                                    fontSize = 14.sp
+                                )
+                            }
+
+                            updateStatus?.let { msg ->
+                                Text(text = msg, color = Color(0xFF4ADE80), fontSize = 14.sp)
+                            }
+                        }
+
                         Text(
                             text = "Nativer NES-Emulator für Amazon Fire TV und Android TV, entwickelt in Kotlin & Jetpack Compose for TV mit dem Open-Source-Kern LibretroDroid / FCEUmm.",
                             color = Color(0xFFCBD5E1),
-                            fontSize = 16.sp
+                            fontSize = 15.sp
                         )
                         Text(
                             text = "Rechtlicher Hinweis: Diese App enthält keine urheberrechtlich geschützten ROMs. Nutzer importieren ausschließlich eigene legale Sicherheitskopien oder Homebrew-ROMs.",
                             color = Color(0xFF94A3B8),
-                            fontSize = 15.sp
+                            fontSize = 14.sp
                         )
                     }
                 }
