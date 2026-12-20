@@ -1,12 +1,15 @@
 package com.firenestv.emulator
 
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.firenestv.emulator.input.EmulatorInputBridge
 import com.firenestv.emulator.ui.MainTvApp
 
 class MainActivity : ComponentActivity() {
@@ -21,6 +24,36 @@ class MainActivity : ComponentActivity() {
         setContent {
             MainTvApp()
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 1. Key-remapping capture mode in Settings
+        val captureHandler = EmulatorInputBridge.onCaptureKey
+        if (captureHandler != null) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (captureHandler(event.keyCode)) {
+                    return true
+                }
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        // 2. Active emulator gameplay (bypasses Compose focus pitfalls on Fire TV)
+        val emuKeyHandler = EmulatorInputBridge.onEmulatorKeyEvent
+        if (emuKeyHandler != null && emuKeyHandler(event)) {
+            return true
+        }
+
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        // Analog sticks and D-Pad hat switches from Bluetooth / USB gamepads
+        val emuMotionHandler = EmulatorInputBridge.onEmulatorMotionEvent
+        if (emuMotionHandler != null && emuMotionHandler(event)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.view.KeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,7 +25,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -33,25 +36,28 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.Button
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.firenestv.emulator.data.AppDatabase
 import com.firenestv.emulator.data.RomEntity
+import com.firenestv.emulator.data.SaveStateManager
 import com.firenestv.emulator.data.SettingsRepository
 import com.firenestv.emulator.data.TvEmulatorSettings
 import com.firenestv.emulator.data.TvScalingMode
 import com.firenestv.emulator.data.TvVideoFilter
 import com.firenestv.emulator.emulator.NesEmulatorScreen
+import com.firenestv.emulator.input.EmulatorInputBridge
+import com.firenestv.emulator.input.GamepadMapper
 import com.firenestv.emulator.rom.RomImportSummary
 import com.firenestv.emulator.rom.RomImporter
 import kotlinx.coroutines.launch
@@ -66,6 +72,13 @@ enum class TvMenuSection(val title: String) {
     ABOUT("Über die App")
 }
 
+private enum class RemapTarget(val label: String) {
+    A("Taste A"),
+    B("Taste B"),
+    START("Start"),
+    SELECT("Select")
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun MainTvApp() {
@@ -74,6 +87,7 @@ fun MainTvApp() {
     val db = remember { AppDatabase.getInstance(context) }
     val romDao = remember { db.romDao() }
     val importer = remember { RomImporter(context, romDao) }
+    val saveManager = remember { SaveStateManager(context) }
     val settingsRepo = remember { SettingsRepository(context) }
 
     val allRoms by romDao.observeAllByName().collectAsState(initial = emptyList())
@@ -83,9 +97,12 @@ fun MainTvApp() {
 
     var activeSection by remember { mutableStateOf(TvMenuSection.LIBRARY) }
     var activeRom by remember { mutableStateOf<RomEntity?>(null) }
+    var activeAutoLoadSlot by remember { mutableStateOf<Int?>(null) }
+    var savesRefreshTick by remember { mutableStateOf(0) }
     var importSummary by remember { mutableStateOf<RomImportSummary?>(null) }
     var importStatusText by remember { mutableStateOf<String?>(null) }
     var isImporting by remember { mutableStateOf(false) }
+    var capturingTarget by remember { mutableStateOf<RemapTarget?>(null) }
 
     // Built-in Fire TV File Browser state (crash-free replacement for missing DocumentsUI on Fire OS)
     var currentBrowserDir by remember {
@@ -116,11 +133,45 @@ fun MainTvApp() {
             if (event == Lifecycle.Event.ON_RESUME) {
                 storageGranted = hasStorageAccess()
                 browserRefreshTick++
+                savesRefreshTick++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Interactive key remapping capture for Fire TV Remote & Bluetooth/USB Gamepads
+    DisposableEffect(capturingTarget) {
+        if (capturingTarget == null) {
+            EmulatorInputBridge.onCaptureKey = null
+        } else {
+            EmulatorInputBridge.onCaptureKey = { keyCode ->
+                if (keyCode == KeyEvent.KEYCODE_BACK) {
+                    capturingTarget = null
+                    true
+                } else {
+                    val target = capturingTarget
+                    capturingTarget = null
+                    if (target != null) {
+                        scope.launch {
+                            settingsRepo.update { cur ->
+                                when (target) {
+                                    RemapTarget.A -> cur.copy(keyA = keyCode)
+                                    RemapTarget.B -> cur.copy(keyB = keyCode)
+                                    RemapTarget.START -> cur.copy(keyStart = keyCode)
+                                    RemapTarget.SELECT -> cur.copy(keySelect = keyCode)
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+            }
+        }
+        onDispose {
+            EmulatorInputBridge.onCaptureKey = null
         }
     }
 
@@ -181,7 +232,6 @@ fun MainTvApp() {
 
         if (safStarted) return
 
-        // Fire TV sticks often lack DocumentsUI (ACTION_OPEN_DOCUMENT). Try ACTION_GET_CONTENT safely.
         val fallbackStarted = runCatching {
             getContentFallbackLauncher.launch("*/*")
         }.isSuccess
@@ -223,8 +273,13 @@ fun MainTvApp() {
         NesEmulatorScreen(
             rom = activeRom!!,
             settings = settings,
+            autoLoadSlot = activeAutoLoadSlot,
             onUpdateSettings = { transform -> scope.launch { settingsRepo.update(transform) } },
-            onExit = { activeRom = null }
+            onExit = {
+                activeRom = null
+                activeAutoLoadSlot = null
+                savesRefreshTick++
+            }
         )
         return
     }
@@ -252,7 +307,9 @@ fun MainTvApp() {
             TvMenuSection.entries.forEach { section ->
                 Button(
                     onClick = {
+                        capturingTarget = null
                         activeSection = section
+                        savesRefreshTick++
                         if (section == TvMenuSection.IMPORT) {
                             storageGranted = hasStorageAccess()
                             browserRefreshTick++
@@ -294,6 +351,10 @@ fun MainTvApp() {
                                 verticalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
                                 items(items, key = { it.id }) { rom ->
+                                    val latestSave = remember(rom.id, savesRefreshTick) {
+                                        saveManager.getLatestSlot(rom.id)
+                                    }
+
                                     Column(
                                         modifier = Modifier
                                             .background(Color(0xFF141923), RoundedCornerShape(16.dp))
@@ -302,17 +363,34 @@ fun MainTvApp() {
                                     ) {
                                         Text(text = rom.title, color = Color.White, fontSize = 18.sp)
                                         Text(
-                                            text = "${rom.mapperName} · ${rom.sizeBytes / 1024} KB",
-                                            color = Color(0xFF94A3B8),
-                                            fontSize = 13.sp
+                                            text = if (latestSave != null) {
+                                                "${rom.mapperName} · Stand: ${latestSave.label} (${latestSave.formattedTime})"
+                                            } else {
+                                                "${rom.mapperName} · ${rom.sizeBytes / 1024} KB"
+                                            },
+                                            color = if (latestSave != null) Color(0xFF4ADE80) else Color(0xFF94A3B8),
+                                            fontSize = 12.sp
                                         )
+                                        if (latestSave != null) {
+                                            Button(
+                                                onClick = {
+                                                    scope.launch {
+                                                        romDao.markPlayed(rom.id, System.currentTimeMillis())
+                                                        activeAutoLoadSlot = latestSave.slot
+                                                        activeRom = rom
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) { Text("Fortsetzen (${latestSave.label})") }
+                                        }
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Button(onClick = {
                                                 scope.launch {
                                                     romDao.markPlayed(rom.id, System.currentTimeMillis())
+                                                    activeAutoLoadSlot = null
                                                     activeRom = rom
                                                 }
-                                            }) { Text("Starten") }
+                                            }) { Text("Neu starten") }
 
                                             Button(onClick = {
                                                 scope.launch {
@@ -358,7 +436,6 @@ fun MainTvApp() {
                             }
                         }
 
-                        // Quick folder shortcuts for Fire TV Remote
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             quickDirs.take(3).forEach { (label, dir) ->
                                 Button(onClick = {
@@ -407,7 +484,6 @@ fun MainTvApp() {
                             fontSize = 13.sp
                         )
 
-                        // Integrated crash-free Fire TV File Browser
                         LazyColumn(
                             modifier = Modifier
                                 .weight(1f)
@@ -477,7 +553,12 @@ fun MainTvApp() {
                 }
 
                 TvMenuSection.SETTINGS -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
                         Text(text = "Einstellungen", color = Color.White, fontSize = 28.sp)
 
                         Text(text = "Bildformat: ${settings.scalingMode.label}", color = Color(0xFFCBD5E1))
@@ -506,6 +587,63 @@ fun MainTvApp() {
                             Button(onClick = {
                                 scope.launch { settingsRepo.update { it.copy(autoSaveOnExit = !it.autoSaveOnExit) } }
                             }) { Text(if (settings.autoSaveOnExit) "Auto-Save: Aktiv" else "Auto-Save: Aus") }
+                        }
+
+                        // Interactive Fire TV Remote & Bluetooth/USB Gamepad Remapping
+                        Text(
+                            text = "Tastenbelegung (Fernbedienung & Controller)",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                        Text(
+                            text = "Standard-Fernbedienung: D-Pad=Steuern · OK=A · Zurückspulen=B · Play/Pause=Start · Vorspulen=Select · Menü/Zurück=Pause & Speichern",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "Standard-Gamepad: D-Pad/Stick=Steuern · A/B/X/Y · L1=Quick-Save · R1=Quick-Load · L2/R2=Pause & Speichern",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp
+                        )
+
+                        capturingTarget?.let { target ->
+                            Text(
+                                text = "Drücke jetzt die gewünschte Taste auf Fernbedienung oder Controller für „${target.label}“ (Zurück = Abbrechen)…",
+                                color = Color(0xFFFBBF24),
+                                fontSize = 15.sp
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { capturingTarget = RemapTarget.A }) {
+                                Text("A: ${GamepadMapper.keyCodeLabel(settings.keyA)}")
+                            }
+                            Button(onClick = { capturingTarget = RemapTarget.B }) {
+                                Text("B: ${GamepadMapper.keyCodeLabel(settings.keyB)}")
+                            }
+                            Button(onClick = { capturingTarget = RemapTarget.START }) {
+                                Text("Start: ${GamepadMapper.keyCodeLabel(settings.keyStart)}")
+                            }
+                            Button(onClick = { capturingTarget = RemapTarget.SELECT }) {
+                                Text("Select: ${GamepadMapper.keyCodeLabel(settings.keySelect)}")
+                            }
+                        }
+
+                        Button(onClick = {
+                            capturingTarget = null
+                            scope.launch {
+                                settingsRepo.update {
+                                    it.copy(
+                                        keyA = KeyEvent.KEYCODE_BUTTON_A,
+                                        keyB = KeyEvent.KEYCODE_BUTTON_B,
+                                        keyStart = KeyEvent.KEYCODE_BUTTON_START,
+                                        keySelect = KeyEvent.KEYCODE_BUTTON_SELECT
+                                    )
+                                }
+                            }
+                        }) {
+                            Text("Standard-Tastenbelegung wiederherstellen")
                         }
                     }
                 }
