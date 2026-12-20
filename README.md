@@ -6,7 +6,7 @@ Ein nativer NES-Emulator in **Kotlin & Jetpack Compose for TV** (inklusive inter
 
 ## Direkter APK-Download (GitHub Releases)
 
-Sobald der erste Release-Tag (z. B. `v1.0.0`) im verknüpften GitHub-Repository erstellt wurde, baut **GitHub Actions** automatisch beide APKs und stellt sie unter den folgenden direkten Links bereit:
+Bei jedem Push auf `main`/`master` (oder bei einem `v*`-Release-Tag) baut **GitHub Actions** automatisch beide APKs und veröffentlicht sie direkt als neuestes GitHub Release.
 
 - **Neueste Release-APK (für Amazon Fire TV & Android TV):**
   `https://github.com/<DEIN-GITHUB-USER>/<DEIN-REPO>/releases/latest/download/FireNES-TV-release.apk`
@@ -15,7 +15,10 @@ Sobald der erste Release-Tag (z. B. `v1.0.0`) im verknüpften GitHub-Repository 
 - **Alle Releases im Überblick:**
   `https://github.com/<DEIN-GITHUB-USER>/<DEIN-REPO>/releases`
 
-> Ersetze `<DEIN-GITHUB-USER>/<DEIN-REPO>` nach dem Push durch deinen GitHub-Repository-Pfad.
+> **Hinweis bei 404-Fehler:**
+> 1. Ersetze `<DEIN-GITHUB-USER>/<DEIN-REPO>` durch deinen echten GitHub-Repository-Pfad (z. B. `maxmustermann/firenes-tv`).
+> 2. Prüfe im GitHub-Tab **Actions**, ob der Workflow **Android TV APK Build & Release** grün durchgelaufen ist und unter **Releases** mindestens eine Version veröffentlicht wurde.
+> 3. Falls dein Repository **privat** ist, funktionieren direkte Downloads auf dem Fire TV ohne Login nicht – stelle das Repository auf **Public** oder lade die APK manuell aus dem Tab **Releases** herunter.
 
 ---
 

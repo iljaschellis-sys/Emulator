@@ -2,6 +2,9 @@ name: Android TV APK Build & Release
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
@@ -29,6 +32,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Android SDK 35 einrichten
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
       - name: Gradle einrichten
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -36,28 +44,36 @@ jobs:
 
       - name: Open-Source Libretro FCEUmm NES-Core herunterladen (arm64-v8a & armeabi-v7a)
         run: |
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          mkdir -p android/app/src/main/jniLibs/armeabi-v7a
+          set -e
+          for ABI in arm64-v8a armeabi-v7a; do
+            DEST="android/app/src/main/jniLibs/${ABI}"
+            mkdir -p "${DEST}"
+            curl -fSL "https://buildbot.libretro.com/nightly/android/latest/${ABI}/fceumm_libretro_android.so.zip" -o "/tmp/fceumm-${ABI}.zip"
+            unzip -o "/tmp/fceumm-${ABI}.zip" -d "${DEST}/"
+            if [ -f "${DEST}/fceumm_libretro_android.so" ]; then
+              mv "${DEST}/fceumm_libretro_android.so" "${DEST}/libfceumm_libretro_android.so"
+            fi
+            ls -lh "${DEST}/"
+          done
 
-          curl -fSL "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/fceumm_libretro_android.so.zip" -o fceumm-arm64.zip
-          unzip -o fceumm-arm64.zip -d android/app/src/main/jniLibs/arm64-v8a/
-          mv android/app/src/main/jniLibs/arm64-v8a/fceumm_libretro_android.so android/app/src/main/jniLibs/arm64-v8a/libfceumm_libretro_android.so
-
-          curl -fSL "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/fceumm_libretro_android.so.zip" -o fceumm-v7a.zip
-          unzip -o fceumm-v7a.zip -d android/app/src/main/jniLibs/armeabi-v7a/
-          mv android/app/src/main/jniLibs/armeabi-v7a/fceumm_libretro_android.so android/app/src/main/jniLibs/armeabi-v7a/libfceumm_libretro_android.so
-
-      - name: Version bestimmen
+      - name: Version und Release-Tag bestimmen
         id: version
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF#refs/tags/v}"
-          else
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#v}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ github.event.inputs.version_name }}" ]]; then
             VER="${{ github.event.inputs.version_name }}"
+            TAG="v${VER}"
+          else
+            VER="1.0.${GITHUB_RUN_NUMBER}"
+            TAG="v${VER}"
           fi
           CODE="${GITHUB_RUN_NUMBER}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "name=${VER}" >> "$GITHUB_OUTPUT"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "Build Version: ${VER} (Tag: ${TAG}, Code: ${CODE})"
 
       - name: Kotlin kompilieren & Debug + Release APK erstellen
         working-directory: android
@@ -65,10 +81,12 @@ jobs:
           gradle assembleDebug assembleRelease \
             -PVERSION_NAME="${{ steps.version.outputs.name }}" \
             -PVERSION_CODE="${{ steps.version.outputs.code }}" \
+            --no-daemon \
             --stacktrace
 
       - name: APKs für Release benennen
         run: |
+          set -e
           mkdir -p release-assets
           cp android/app/build/outputs/apk/release/app-release*.apk release-assets/FireNES-TV-release.apk
           cp android/app/build/outputs/apk/debug/app-debug.apk release-assets/FireNES-TV-debug.apk
@@ -81,17 +99,19 @@ jobs:
           path: release-assets/*.apk
 
       - name: GitHub Release mit direktem APK-Download veröffentlichen
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: "FireNES TV v${{ steps.version.outputs.name }}"
+          tag_name: "${{ steps.version.outputs.tag }}"
+          name: "FireNES TV ${{ steps.version.outputs.tag }}"
+          make_latest: "true"
           body: |
-            ## FireNES TV v${{ steps.version.outputs.name }} (Amazon Fire TV & Android TV)
+            ## FireNES TV ${{ steps.version.outputs.tag }} (Amazon Fire TV & Android TV)
 
             ### Direkte Downloads
             - **Release-APK (empfohlen für Fire TV):** `FireNES-TV-release.apk`
-            - **Debug-APK (für Entwickler & Tests):** `FireNES-TV-debug.apk`
+            - **Debug-APK (für Tests & Entwickler):** `FireNES-TV-debug.apk`
 
+            Dieser Download ist über `releases/latest/download/FireNES-TV-release.apk` direkt für die Fire-TV-Downloader-App erreichbar.
             Installationsanleitung per Downloader-App oder ADB findest du in der `README.md`.
           files: |
             release-assets/FireNES-TV-release.apk
