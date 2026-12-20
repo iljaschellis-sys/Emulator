@@ -11,14 +11,18 @@ import android.view.KeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -30,22 +34,28 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.tv.material3.Button
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.firenestv.emulator.BuildConfig
@@ -63,6 +73,7 @@ import com.firenestv.emulator.rom.RomImportSummary
 import com.firenestv.emulator.rom.RomImporter
 import com.firenestv.emulator.update.AppUpdater
 import com.firenestv.emulator.update.ReleaseInfo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -80,6 +91,12 @@ private enum class RemapTarget(val label: String) {
     B("Taste B"),
     START("Start"),
     SELECT("Select")
+}
+
+private enum class TvSortOrder(val label: String) {
+    NAME("A–Z"),
+    RECENT("Zuletzt gespielt"),
+    ADDED("Neueste")
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -101,6 +118,8 @@ fun MainTvApp() {
     var activeSection by remember { mutableStateOf(TvMenuSection.LIBRARY) }
     var activeRom by remember { mutableStateOf<RomEntity?>(null) }
     var activeAutoLoadSlot by remember { mutableStateOf<Int?>(null) }
+    var sortOrder by remember { mutableStateOf(TvSortOrder.NAME) }
+    var pendingDeleteRom by remember { mutableStateOf<RomEntity?>(null) }
     var savesRefreshTick by remember { mutableStateOf(0) }
     var importSummary by remember { mutableStateOf<RomImportSummary?>(null) }
     var importStatusText by remember { mutableStateOf<String?>(null) }
@@ -114,7 +133,7 @@ fun MainTvApp() {
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf(0) }
 
-    // Built-in Fire TV File Browser state (crash-free replacement for missing DocumentsUI on Fire OS)
+    // Built-in Fire TV File Browser state
     var currentBrowserDir by remember {
         mutableStateOf<File>(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -239,16 +258,14 @@ fun MainTvApp() {
         val safStarted = runCatching {
             openDocumentLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
         }.isSuccess
-
         if (safStarted) return
 
         val fallbackStarted = runCatching {
             getContentFallbackLauncher.launch("*/*")
         }.isSuccess
-
         if (!fallbackStarted) {
             importStatusText =
-                "Auf diesem Fire TV ist kein System-Dateiauswahldialog vorhanden. Bitte nutze einfach den integrierten Datei-Browser darunter (z. B. Downloads)."
+                "Kein System-Dateiauswahldialog vorhanden – nutze direkt den integrierten Datei-Browser unten."
         }
     }
 
@@ -297,92 +314,316 @@ fun MainTvApp() {
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0B0D11))
+            .background(TvColors.Canvas)
     ) {
-        // Left Fire TV Navigation Rail (Exact 6-item Menu)
+        // Sleek Obsidian & Crimson TV Sidebar
         Column(
             modifier = Modifier
-                .width(280.dp)
+                .width(276.dp)
                 .fillMaxHeight()
-                .background(Color(0xFF11151C))
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .background(TvColors.Sidebar)
+                .padding(horizontal = 20.dp, vertical = 26.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "FireNES TV",
-                color = Color.White,
-                fontSize = 24.sp,
-                modifier = Modifier.padding(bottom = 16.dp)
-            )
-            TvMenuSection.entries.forEach { section ->
-                Button(
-                    onClick = {
-                        capturingTarget = null
-                        activeSection = section
-                        savesRefreshTick++
-                        if (section == TvMenuSection.IMPORT) {
-                            storageGranted = hasStorageAccess()
-                            browserRefreshTick++
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(text = section.title, fontSize = 16.sp)
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .background(TvColors.Accent, RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "FN",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "FireNES TV",
+                            color = Color.White,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            color = TvColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                TvMenuSection.entries.forEach { section ->
+                    val countSuffix = when (section) {
+                        TvMenuSection.LIBRARY -> if (allRoms.isNotEmpty()) " (${allRoms.size})" else ""
+                        TvMenuSection.RECENT -> if (recentRoms.isNotEmpty()) " (${recentRoms.size})" else ""
+                        TvMenuSection.FAVORITES -> if (favoriteRoms.isNotEmpty()) " (${favoriteRoms.size})" else ""
+                        else -> ""
+                    }
+                    TvActionButton(
+                        text = "${section.title}$countSuffix",
+                        isPrimary = activeSection == section,
+                        fontSizeSp = 15,
+                        onClick = {
+                            capturingTarget = null
+                            activeSection = section
+                            savesRefreshTick++
+                            if (section == TvMenuSection.IMPORT) {
+                                storageGranted = hasStorageAccess()
+                                browserRefreshTick++
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TvColors.CardSubtle, RoundedCornerShape(12.dp))
+                    .border(1.dp, Color(0x14FFFFFF), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(text = "Steuerung", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(text = "D-Pad · OK · Zurück", color = TvColors.TextSecondary, fontSize = 11.sp)
+                Text(text = "Gamepad: L1 Save · R1 Load", color = TvColors.TextMuted, fontSize = 11.sp)
             }
         }
 
-        // Main 10-Foot TV Content Stage
+        // Main 10-Foot TV Stage
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .padding(32.dp)
+                .padding(horizontal = 32.dp, vertical = 26.dp)
         ) {
             when (activeSection) {
                 TvMenuSection.LIBRARY, TvMenuSection.RECENT, TvMenuSection.FAVORITES -> {
-                    val items = when (activeSection) {
+                    val baseItems = when (activeSection) {
                         TvMenuSection.LIBRARY -> allRoms
                         TvMenuSection.RECENT -> recentRoms
                         else -> favoriteRoms
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                        Text(text = activeSection.title, color = Color.White, fontSize = 28.sp)
-                        if (items.isEmpty()) {
-                            Text(
-                                text = "Keine Spiele vorhanden. Importiere eigene .nes- oder .zip-Dateien im Menü „ZIP-ROM importieren“.",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 16.sp
-                            )
+                    val sortedItems = remember(baseItems, sortOrder) {
+                        when (sortOrder) {
+                            TvSortOrder.NAME -> baseItems.sortedBy { it.title.lowercase() }
+                            TvSortOrder.RECENT -> baseItems.sortedByDescending { it.lastPlayedAt ?: 0L }
+                            TvSortOrder.ADDED -> baseItems.sortedByDescending { it.addedAt }
+                        }
+                    }
+
+                    val heroRom = remember(recentRoms, allRoms) {
+                        recentRoms.firstOrNull() ?: allRoms.firstOrNull()
+                    }
+                    val heroLatestSave = remember(heroRom?.id, savesRefreshTick) {
+                        heroRom?.let { saveManager.getLatestSlot(it.id) }
+                    }
+
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        // Sleek TV Hero Card on Library Home
+                        if (activeSection == TvMenuSection.LIBRARY && heroRom != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(Color(0xFF1D151B), Color(0xFF141923))
+                                        ),
+                                        RoundedCornerShape(18.dp)
+                                    )
+                                    .border(1.dp, Color(0x33DC2626), RoundedCornerShape(18.dp))
+                                    .padding(horizontal = 24.dp, vertical = 18.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (heroRom.lastPlayedAt != null) "Zuletzt gespielt" else "Bereit zum Start",
+                                        color = Color(0xFFFCA5A5),
+                                        fontSize = 12.sp
+                                    )
+                                    Text(
+                                        text = heroRom.title,
+                                        color = Color.White,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (heroLatestSave != null) {
+                                            "${heroRom.mapperName} · Spielstand: ${heroLatestSave.label} (${heroLatestSave.formattedTime})"
+                                        } else {
+                                            "${heroRom.mapperName} · ${(heroRom.sizeBytes / 1024).coerceAtLeast(1)} KB"
+                                        },
+                                        color = TvColors.TextSecondary,
+                                        fontSize = 13.sp
+                                    )
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (heroLatestSave != null) {
+                                        TvActionButton(
+                                            text = "Fortsetzen",
+                                            isPrimary = true,
+                                            onClick = {
+                                                scope.launch {
+                                                    romDao.markPlayed(heroRom.id, System.currentTimeMillis())
+                                                    activeAutoLoadSlot = heroLatestSave.slot
+                                                    activeRom = heroRom
+                                                }
+                                            }
+                                        )
+                                    }
+                                    TvActionButton(
+                                        text = if (heroLatestSave != null) "Neu starten" else "Jetzt spielen",
+                                        isPrimary = heroLatestSave == null,
+                                        onClick = {
+                                            scope.launch {
+                                                romDao.markPlayed(heroRom.id, System.currentTimeMillis())
+                                                activeAutoLoadSlot = null
+                                                activeRom = heroRom
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Header & Sort Controls
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = activeSection.title,
+                                    color = Color.White,
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${sortedItems.size} Spiele · ${favoriteRoms.size} Favoriten",
+                                    color = TvColors.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+
+                            if (sortedItems.size > 1) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TvSortOrder.entries.forEach { order ->
+                                        TvActionButton(
+                                            text = order.label,
+                                            isActive = sortOrder == order,
+                                            fontSizeSp = 12,
+                                            onClick = { sortOrder = order }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (sortedItems.isEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(TvColors.Card, RoundedCornerShape(18.dp))
+                                    .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(18.dp))
+                                    .padding(32.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = when (activeSection) {
+                                        TvMenuSection.FAVORITES -> "Noch keine Favoriten markiert"
+                                        TvMenuSection.RECENT -> "Noch keine Spiele gestartet"
+                                        else -> "Deine Spielebibliothek ist noch leer"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Importiere deine eigenen .nes-Dateien oder ZIP-Archive direkt über den integrierten Datei-Browser.",
+                                    color = TvColors.TextSecondary,
+                                    fontSize = 14.sp
+                                )
+                                if (activeSection == TvMenuSection.LIBRARY) {
+                                    TvActionButton(
+                                        text = "ZIP-ROM importieren",
+                                        isPrimary = true,
+                                        onClick = {
+                                            activeSection = TvMenuSection.IMPORT
+                                            storageGranted = hasStorageAccess()
+                                            browserRefreshTick++
+                                        }
+                                    )
+                                }
+                            }
                         } else {
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(3),
-                                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(18.dp)
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
-                                items(items, key = { it.id }) { rom ->
+                                items(sortedItems, key = { it.id }) { rom ->
                                     val latestSave = remember(rom.id, savesRefreshTick) {
                                         saveManager.getLatestSlot(rom.id)
                                     }
 
                                     Column(
                                         modifier = Modifier
-                                            .background(Color(0xFF141923), RoundedCornerShape(16.dp))
-                                            .padding(18.dp),
+                                            .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                            .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
+                                            .padding(16.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Text(text = rom.title, color = Color.White, fontSize = 18.sp)
-                                        Text(
-                                            text = if (latestSave != null) {
-                                                "${rom.mapperName} · Stand: ${latestSave.label} (${latestSave.formattedTime})"
-                                            } else {
-                                                "${rom.mapperName} · ${rom.sizeBytes / 1024} KB"
-                                            },
-                                            color = if (latestSave != null) Color(0xFF4ADE80) else Color(0xFF94A3B8),
-                                            fontSize = 12.sp
-                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = rom.title,
+                                                color = Color.White,
+                                                fontSize = 17.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${rom.mapperName} · ${(rom.sizeBytes / 1024).coerceAtLeast(1)} KB",
+                                                color = TvColors.TextSecondary,
+                                                fontSize = 12.sp
+                                            )
+                                            Text(
+                                                text = if (latestSave != null) {
+                                                    "Stand: ${latestSave.label} (${latestSave.formattedTime})"
+                                                } else {
+                                                    "Kein Spielstand gespeichert"
+                                                },
+                                                color = if (latestSave != null) TvColors.Success else TvColors.TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+
                                         if (latestSave != null) {
-                                            Button(
+                                            TvActionButton(
+                                                text = "Fortsetzen (${latestSave.label})",
+                                                isPrimary = true,
+                                                fontSizeSp = 13,
                                                 onClick = {
                                                     scope.launch {
                                                         romDao.markPlayed(rom.id, System.currentTimeMillis())
@@ -391,22 +632,39 @@ fun MainTvApp() {
                                                     }
                                                 },
                                                 modifier = Modifier.fillMaxWidth()
-                                            ) { Text("Fortsetzen (${latestSave.label})") }
+                                            )
                                         }
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Button(onClick = {
-                                                scope.launch {
-                                                    romDao.markPlayed(rom.id, System.currentTimeMillis())
-                                                    activeAutoLoadSlot = null
-                                                    activeRom = rom
-                                                }
-                                            }) { Text("Neu starten") }
 
-                                            Button(onClick = {
-                                                scope.launch {
-                                                    romDao.setFavorite(rom.id, !rom.isFavorite)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            TvActionButton(
+                                                text = if (latestSave != null) "Neu" else "Starten",
+                                                isPrimary = latestSave == null,
+                                                fontSizeSp = 13,
+                                                onClick = {
+                                                    scope.launch {
+                                                        romDao.markPlayed(rom.id, System.currentTimeMillis())
+                                                        activeAutoLoadSlot = null
+                                                        activeRom = rom
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TvActionButton(
+                                                text = if (rom.isFavorite) "★" else "☆",
+                                                isActive = rom.isFavorite,
+                                                fontSizeSp = 14,
+                                                onClick = {
+                                                    scope.launch {
+                                                        romDao.setFavorite(rom.id, !rom.isFavorite)
+                                                    }
                                                 }
-                                            }) { Text(if (rom.isFavorite) "★" else "☆") }
+                                            )
+                                            TvActionButton(
+                                                text = "✕",
+                                                isDanger = true,
+                                                fontSizeSp = 13,
+                                                onClick = { pendingDeleteRom = rom }
+                                            )
                                         }
                                     }
                                 }
@@ -423,66 +681,92 @@ fun MainTvApp() {
 
                     Column(
                         modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(text = "ZIP-ROM importieren", color = Color.White, fontSize = 26.sp)
+                        Text(
+                            text = "ZIP-ROM importieren",
+                            color = Color.White,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold
+                        )
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = {
-                                storageGranted = hasStorageAccess()
-                                browserRefreshTick++
-                            }) {
-                                Text("Liste aktualisieren")
-                            }
-
-                            if (!storageGranted) {
-                                Button(onClick = { requestStorageAccess() }) {
-                                    Text("Speicherzugriff erlauben")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TvActionButton(
+                                text = "Aktualisieren",
+                                fontSizeSp = 13,
+                                onClick = {
+                                    storageGranted = hasStorageAccess()
+                                    browserRefreshTick++
                                 }
+                            )
+                            if (!storageGranted) {
+                                TvActionButton(
+                                    text = "Speicherzugriff erlauben",
+                                    isPrimary = true,
+                                    fontSizeSp = 13,
+                                    onClick = { requestStorageAccess() }
+                                )
                             }
-
-                            Button(onClick = { launchSafeSystemPicker() }) {
-                                Text("System-Dateiauswahl (optional)")
-                            }
+                            TvActionButton(
+                                text = "System-Dialog (optional)",
+                                fontSizeSp = 13,
+                                onClick = { launchSafeSystemPicker() }
+                            )
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             quickDirs.take(3).forEach { (label, dir) ->
-                                Button(onClick = {
-                                    currentBrowserDir = dir
-                                    browserRefreshTick++
-                                }) {
-                                    Text(label, fontSize = 13.sp)
-                                }
+                                TvActionButton(
+                                    text = label,
+                                    isActive = currentBrowserDir.absolutePath == dir.absolutePath,
+                                    fontSizeSp = 12,
+                                    onClick = {
+                                        currentBrowserDir = dir
+                                        browserRefreshTick++
+                                    }
+                                )
                             }
                         }
 
                         importStatusText?.let { msg ->
-                            Text(text = msg, color = Color(0xFFFBBF24), fontSize = 14.sp)
+                            Text(text = msg, color = TvColors.Warning, fontSize = 13.sp)
                         }
 
                         importSummary?.let { s ->
-                            val summaryColor = if (s.importedCount > 0) Color(0xFF4ADE80) else Color(0xFFF87171)
-                            Column(
+                            val ok = s.importedCount > 0
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(Color(0xFF141923), RoundedCornerShape(12.dp))
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    .background(TvColors.Card, RoundedCornerShape(12.dp))
+                                    .border(
+                                        1.dp,
+                                        if (ok) TvColors.Success else TvColors.Danger,
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Importiert: ${s.importedCount} · Duplikate: ${s.duplicateNames.size} · Ungültig: ${s.invalidNames.size}",
-                                    color = summaryColor,
-                                    fontSize = 15.sp
-                                )
-                                s.errorMessage?.let { err ->
-                                    Text(text = "Fehler: $err", color = Color(0xFFFCA5A5), fontSize = 13.sp)
-                                }
-                                if (s.invalidNames.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
                                     Text(
-                                        text = s.invalidNames.joinToString(", "),
-                                        color = Color(0xFF94A3B8),
-                                        fontSize = 12.sp
+                                        text = "Importiert: ${s.importedCount} · Duplikate: ${s.duplicateNames.size} · Ungültig: ${s.invalidNames.size}",
+                                        color = if (ok) TvColors.Success else TvColors.Danger,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    s.errorMessage?.let { err ->
+                                        Text(text = err, color = TvColors.Danger, fontSize = 12.sp)
+                                    }
+                                }
+                                if (ok) {
+                                    TvActionButton(
+                                        text = "Zur Bibliothek",
+                                        isPrimary = true,
+                                        fontSizeSp = 13,
+                                        onClick = { activeSection = TvMenuSection.LIBRARY }
                                     )
                                 }
                             }
@@ -490,29 +774,30 @@ fun MainTvApp() {
 
                         Text(
                             text = "Ordner: ${currentBrowserDir.absolutePath}",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 13.sp
+                            color = TvColors.TextSecondary,
+                            fontSize = 12.sp
                         )
 
                         LazyColumn(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .background(Color(0xFF141923), RoundedCornerShape(16.dp))
+                                .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             currentBrowserDir.parentFile?.let { parent ->
                                 item(key = "__parent__") {
-                                    Button(
+                                    TvActionButton(
+                                        text = "⬆ .. (Übergeordneter Ordner)",
+                                        fontSizeSp = 14,
                                         onClick = {
                                             currentBrowserDir = parent
                                             browserRefreshTick++
                                         },
                                         modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("⬆ .. (Übergeordneter Ordner)", fontSize = 14.sp)
-                                    }
+                                    )
                                 }
                             }
 
@@ -520,18 +805,26 @@ fun MainTvApp() {
                                 item(key = "__empty__") {
                                     Text(
                                         text = if (!storageGranted) {
-                                            "Kein Zugriff auf diesen Ordner. Klicke oben auf „Speicherzugriff erlauben“, um ZIP-Dateien aus dem Downloads-Ordner anzuzeigen."
+                                            "Kein Zugriff auf diesen Ordner. Klicke oben auf „Speicherzugriff erlauben“, um ZIP-Dateien aus Downloads anzuzeigen."
                                         } else {
                                             "Keine Ordner oder .zip/.nes-Dateien in diesem Verzeichnis gefunden."
                                         },
-                                        color = Color(0xFF94A3B8),
+                                        color = TvColors.TextSecondary,
                                         fontSize = 14.sp,
                                         modifier = Modifier.padding(12.dp)
                                     )
                                 }
                             } else {
                                 items(browserEntries, key = { it.file.absolutePath }) { entry ->
-                                    Button(
+                                    val prefix = if (entry.isDirectory) "📁 " else "🎮 "
+                                    val sizeInfo = if (entry.isDirectory) {
+                                        ""
+                                    } else {
+                                        " (${(entry.sizeBytes / 1024).coerceAtLeast(1)} KB)"
+                                    }
+                                    TvActionButton(
+                                        text = "$prefix${entry.label}$sizeInfo",
+                                        fontSizeSp = 14,
                                         onClick = {
                                             if (entry.isDirectory) {
                                                 currentBrowserDir = entry.file
@@ -547,15 +840,7 @@ fun MainTvApp() {
                                             }
                                         },
                                         modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        val prefix = if (entry.isDirectory) "📁 " else "🎮 "
-                                        val sizeInfo = if (entry.isDirectory) {
-                                            ""
-                                        } else {
-                                            " (${(entry.sizeBytes / 1024).coerceAtLeast(1)} KB)"
-                                        }
-                                        Text(text = "$prefix${entry.label}$sizeInfo", fontSize = 14.sp)
-                                    }
+                                    )
                                 }
                             }
                         }
@@ -569,91 +854,142 @@ fun MainTvApp() {
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        Text(text = "Einstellungen", color = Color.White, fontSize = 28.sp)
-
-                        Text(text = "Bildformat: ${settings.scalingMode.label}", color = Color(0xFFCBD5E1))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvScalingMode.entries.forEach { mode ->
-                                Button(onClick = {
-                                    scope.launch { settingsRepo.update { it.copy(scalingMode = mode) } }
-                                }) { Text(mode.label) }
-                            }
-                        }
-
-                        Text(text = "Bildschirmfilter: ${settings.videoFilter.label}", color = Color(0xFFCBD5E1))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvVideoFilter.entries.forEach { filter ->
-                                Button(onClick = {
-                                    scope.launch { settingsRepo.update { it.copy(videoFilter = filter) } }
-                                }) { Text(filter.label) }
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = {
-                                scope.launch { settingsRepo.update { it.copy(audioEnabled = !it.audioEnabled) } }
-                            }) { Text(if (settings.audioEnabled) "Audio: Aktiv" else "Audio: Stumm") }
-
-                            Button(onClick = {
-                                scope.launch { settingsRepo.update { it.copy(autoSaveOnExit = !it.autoSaveOnExit) } }
-                            }) { Text(if (settings.autoSaveOnExit) "Auto-Save: Aktiv" else "Auto-Save: Aus") }
-                        }
-
-                        // Interactive Fire TV Remote & Bluetooth/USB Gamepad Remapping
                         Text(
-                            text = "Tastenbelegung (Fernbedienung & Controller)",
+                            text = "Einstellungen",
                             color = Color.White,
-                            fontSize = 20.sp,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
-                        Text(
-                            text = "Standard-Fernbedienung: D-Pad=Steuern · OK=A · Zurückspulen=B · Play/Pause=Start · Vorspulen=Select · Menü/Zurück=Pause & Speichern",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 13.sp
-                        )
-                        Text(
-                            text = "Standard-Gamepad: D-Pad/Stick=Steuern · A/B/X/Y · L1=Quick-Save · R1=Quick-Load · L2/R2=Pause & Speichern",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 13.sp
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold
                         )
 
-                        capturingTarget?.let { target ->
-                            Text(
-                                text = "Drücke jetzt die gewünschte Taste auf Fernbedienung oder Controller für „${target.label}“ (Zurück = Abbrechen)…",
-                                color = Color(0xFFFBBF24),
-                                fontSize = 15.sp
-                            )
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = { capturingTarget = RemapTarget.A }) {
-                                Text("A: ${GamepadMapper.keyCodeLabel(settings.keyA)}")
-                            }
-                            Button(onClick = { capturingTarget = RemapTarget.B }) {
-                                Text("B: ${GamepadMapper.keyCodeLabel(settings.keyB)}")
-                            }
-                            Button(onClick = { capturingTarget = RemapTarget.START }) {
-                                Text("Start: ${GamepadMapper.keyCodeLabel(settings.keyStart)}")
-                            }
-                            Button(onClick = { capturingTarget = RemapTarget.SELECT }) {
-                                Text("Select: ${GamepadMapper.keyCodeLabel(settings.keySelect)}")
-                            }
-                        }
-
-                        Button(onClick = {
-                            capturingTarget = null
-                            scope.launch {
-                                settingsRepo.update {
-                                    it.copy(
-                                        keyA = KeyEvent.KEYCODE_BUTTON_A,
-                                        keyB = KeyEvent.KEYCODE_BUTTON_B,
-                                        keyStart = KeyEvent.KEYCODE_BUTTON_START,
-                                        keySelect = KeyEvent.KEYCODE_BUTTON_SELECT
+                        // Video Settings Card
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(text = "Bildformat & Filter", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvScalingMode.entries.forEach { mode ->
+                                    TvActionButton(
+                                        text = mode.label,
+                                        isActive = settings.scalingMode == mode,
+                                        fontSizeSp = 13,
+                                        onClick = { scope.launch { settingsRepo.update { it.copy(scalingMode = mode) } } }
                                     )
                                 }
                             }
-                        }) {
-                            Text("Standard-Tastenbelegung wiederherstellen")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvVideoFilter.entries.forEach { filter ->
+                                    TvActionButton(
+                                        text = filter.label,
+                                        isActive = settings.videoFilter == filter,
+                                        fontSizeSp = 13,
+                                        onClick = { scope.launch { settingsRepo.update { it.copy(videoFilter = filter) } } }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Audio & Auto-Save Card
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(text = "Audio & Spielstände", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvActionButton(
+                                    text = if (settings.audioEnabled) "Audio: Ein" else "Audio: Stumm",
+                                    isActive = settings.audioEnabled,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(audioEnabled = !it.audioEnabled) } } }
+                                )
+                                TvActionButton(
+                                    text = if (settings.autoSaveOnExit) "Auto-Save beim Beenden: Ein" else "Auto-Save beim Beenden: Aus",
+                                    isActive = settings.autoSaveOnExit,
+                                    onClick = { scope.launch { settingsRepo.update { it.copy(autoSaveOnExit = !it.autoSaveOnExit) } } }
+                                )
+                            }
+                        }
+
+                        // Controller & Remote Remapping Card
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Tastenbelegung (Fernbedienung & Controller)",
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Fernbedienung: D-Pad · OK=A · Zurückspulen=B · Play/Pause=Start · Menü/Zurück=Pause  |  Gamepad: L1=Quick-Save · R1=Quick-Load",
+                                color = TvColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+
+                            capturingTarget?.let { target ->
+                                Text(
+                                    text = "Drücke jetzt die gewünschte Taste für „${target.label}“ (Zurück = Abbrechen)…",
+                                    color = TvColors.Warning,
+                                    fontSize = 14.sp
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvActionButton(
+                                    text = "A: ${GamepadMapper.keyCodeLabel(settings.keyA)}",
+                                    isActive = capturingTarget == RemapTarget.A,
+                                    fontSizeSp = 13,
+                                    onClick = { capturingTarget = RemapTarget.A }
+                                )
+                                TvActionButton(
+                                    text = "B: ${GamepadMapper.keyCodeLabel(settings.keyB)}",
+                                    isActive = capturingTarget == RemapTarget.B,
+                                    fontSizeSp = 13,
+                                    onClick = { capturingTarget = RemapTarget.B }
+                                )
+                                TvActionButton(
+                                    text = "Start: ${GamepadMapper.keyCodeLabel(settings.keyStart)}",
+                                    isActive = capturingTarget == RemapTarget.START,
+                                    fontSizeSp = 13,
+                                    onClick = { capturingTarget = RemapTarget.START }
+                                )
+                                TvActionButton(
+                                    text = "Select: ${GamepadMapper.keyCodeLabel(settings.keySelect)}",
+                                    isActive = capturingTarget == RemapTarget.SELECT,
+                                    fontSizeSp = 13,
+                                    onClick = { capturingTarget = RemapTarget.SELECT }
+                                )
+                            }
+
+                            TvActionButton(
+                                text = "Standard-Tastenbelegung wiederherstellen",
+                                fontSizeSp = 12,
+                                onClick = {
+                                    capturingTarget = null
+                                    scope.launch {
+                                        settingsRepo.update {
+                                            it.copy(
+                                                keyA = KeyEvent.KEYCODE_BUTTON_A,
+                                                keyB = KeyEvent.KEYCODE_BUTTON_B,
+                                                keyStart = KeyEvent.KEYCODE_BUTTON_START,
+                                                keySelect = KeyEvent.KEYCODE_BUTTON_SELECT
+                                            )
+                                        }
+                                    }
+                                }
+                            )
                         }
                     }
                 }
@@ -665,79 +1001,93 @@ fun MainTvApp() {
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        Text(text = "Über FireNES TV", color = Color.White, fontSize = 28.sp)
+                        Text(
+                            text = "Über FireNES TV",
+                            color = Color.White,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                         Text(
                             text = "Installierte Version: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 15.sp
+                            color = TvColors.TextSecondary,
+                            fontSize = 14.sp
                         )
 
-                        // In-App Update Card (GitHub Releases)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(Color(0xFF141923), RoundedCornerShape(16.dp))
+                                .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
                                 .padding(20.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(text = "App-Aktualisierung (über APK)", color = Color.White, fontSize = 19.sp)
                             Text(
-                                text = "Prüft GitHub Releases (iljaschellis-sys/Emulator) auf eine neuere FireNES-TV-APK und startet die Installation direkt auf dem Fire TV.",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 14.sp
+                                text = "App-Aktualisierung (über APK)",
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Prüft GitHub Releases (iljaschellis-sys/Emulator) auf eine neuere Version und startet die Installation direkt auf dem Fire TV.",
+                                color = TvColors.TextSecondary,
+                                fontSize = 13.sp
                             )
 
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(onClick = {
-                                    if (isCheckingUpdate || isDownloadingUpdate) return@Button
-                                    isCheckingUpdate = true
-                                    updateStatus = "Suche nach neuer Version auf GitHub…"
-                                    scope.launch {
-                                        val res = AppUpdater.checkForUpdate()
-                                        isCheckingUpdate = false
-                                        res.onSuccess { info ->
-                                            updateInfo = info
-                                            updateStatus = if (info.isNewer) {
-                                                "Neue Version verfügbar: ${info.tagName}"
-                                            } else {
-                                                "Du nutzt bereits die aktuelle Version (${info.tagName})."
+                                TvActionButton(
+                                    text = if (isCheckingUpdate) "Prüfe…" else "Nach Update suchen",
+                                    isPrimary = updateInfo?.isNewer != true,
+                                    onClick = {
+                                        if (isCheckingUpdate || isDownloadingUpdate) return@TvActionButton
+                                        isCheckingUpdate = true
+                                        updateStatus = "Suche nach neuer Version auf GitHub…"
+                                        scope.launch {
+                                            val res = AppUpdater.checkForUpdate()
+                                            isCheckingUpdate = false
+                                            res.onSuccess { info ->
+                                                updateInfo = info
+                                                updateStatus = if (info.isNewer) {
+                                                    "Neue Version verfügbar: ${info.tagName}"
+                                                } else {
+                                                    "Du nutzt bereits die aktuelle Version (${info.tagName})."
+                                                }
+                                            }.onFailure { err ->
+                                                updateStatus = "Update-Prüfung fehlgeschlagen: ${err.localizedMessage ?: "Keine Verbindung"}"
                                             }
-                                        }.onFailure { err ->
-                                            updateStatus = "Update-Prüfung fehlgeschlagen: ${err.localizedMessage ?: "Keine Verbindung"}"
                                         }
                                     }
-                                }) {
-                                    Text(if (isCheckingUpdate) "Prüfe…" else "Nach Update suchen")
-                                }
+                                )
 
                                 val info = updateInfo
                                 if (info != null && info.isNewer && !isDownloadingUpdate) {
-                                    Button(onClick = {
-                                        if (!AppUpdater.canRequestPackageInstalls(context)) {
-                                            updateStatus = "Bitte erlaube „Unbekannte Apps installieren“ für FireNES TV und klicke danach erneut."
-                                            AppUpdater.openInstallPermissionSettings(context)
-                                            return@Button
-                                        }
-                                        isDownloadingUpdate = true
-                                        downloadProgress = 0
-                                        updateStatus = "Lade ${info.tagName} herunter…"
-                                        scope.launch {
-                                            val dl = AppUpdater.downloadApk(context, info.downloadUrl) { pct ->
-                                                downloadProgress = pct
+                                    TvActionButton(
+                                        text = "Update ${info.tagName} installieren",
+                                        isPrimary = true,
+                                        onClick = {
+                                            if (!AppUpdater.canRequestPackageInstalls(context)) {
+                                                updateStatus = "Bitte erlaube „Unbekannte Apps installieren“ für FireNES TV und klicke danach erneut."
+                                                AppUpdater.openInstallPermissionSettings(context)
+                                                return@TvActionButton
                                             }
-                                            isDownloadingUpdate = false
-                                            dl.onSuccess { apk ->
-                                                updateStatus = "Starte Installation von ${info.tagName}…"
-                                                AppUpdater.launchInstaller(context, apk).onFailure { err ->
-                                                    updateStatus = "Installer konnte nicht geöffnet werden: ${err.localizedMessage ?: "Fehler"}"
+                                            isDownloadingUpdate = true
+                                            downloadProgress = 0
+                                            updateStatus = "Lade ${info.tagName} herunter…"
+                                            scope.launch {
+                                                val dl = AppUpdater.downloadApk(context, info.downloadUrl) { pct ->
+                                                    downloadProgress = pct
                                                 }
-                                            }.onFailure { err ->
-                                                updateStatus = "Download fehlgeschlagen: ${err.localizedMessage ?: "Fehler"}"
+                                                isDownloadingUpdate = false
+                                                dl.onSuccess { apk ->
+                                                    updateStatus = "Starte Installation von ${info.tagName}…"
+                                                    AppUpdater.launchInstaller(context, apk).onFailure { err ->
+                                                        updateStatus = "Installer konnte nicht geöffnet werden: ${err.localizedMessage ?: "Fehler"}"
+                                                    }
+                                                }.onFailure { err ->
+                                                    updateStatus = "Download fehlgeschlagen: ${err.localizedMessage ?: "Fehler"}"
+                                                }
                                             }
                                         }
-                                    }) {
-                                        Text("Update ${info.tagName} installieren")
-                                    }
+                                    )
                                 }
                             }
 
@@ -750,20 +1100,87 @@ fun MainTvApp() {
                             }
 
                             updateStatus?.let { msg ->
-                                Text(text = msg, color = Color(0xFF4ADE80), fontSize = 14.sp)
+                                Text(text = msg, color = TvColors.Success, fontSize = 14.sp)
                             }
                         }
 
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TvColors.Card, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(16.dp))
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "System & Rechtliches",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Nativer NES-Emulator für Amazon Fire TV und Android TV in Kotlin & Jetpack Compose for TV mit dem Open-Source-Kern LibretroDroid / FCEUmm.",
+                                color = TvColors.TextSecondary,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "Keine urheberrechtlich geschützten ROMs enthalten. Nutzer importieren ausschließlich eigene legale Sicherheitskopien oder Homebrew-ROMs.",
+                                color = TvColors.TextMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Safe 2-step delete confirmation overlay (prevents accidental deletion via Fire TV Remote)
+            pendingDeleteRom?.let { rom ->
+                val cancelFocusRequester = remember(rom.id) { FocusRequester() }
+                LaunchedEffect(rom.id) {
+                    delay(60)
+                    runCatching { cancelFocusRequester.requestFocus() }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xD90B0D11)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth(0.6f)
+                            .background(TvColors.Card, RoundedCornerShape(18.dp))
+                            .border(1.dp, TvColors.Danger, RoundedCornerShape(18.dp))
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text(text = "Spiel entfernen?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Nativer NES-Emulator für Amazon Fire TV und Android TV, entwickelt in Kotlin & Jetpack Compose for TV mit dem Open-Source-Kern LibretroDroid / FCEUmm.",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 15.sp
-                        )
-                        Text(
-                            text = "Rechtlicher Hinweis: Diese App enthält keine urheberrechtlich geschützten ROMs. Nutzer importieren ausschließlich eigene legale Sicherheitskopien oder Homebrew-ROMs.",
-                            color = Color(0xFF94A3B8),
+                            text = "„${rom.title}“ und alle zugehörigen Spielstände werden aus der Bibliothek entfernt.",
+                            color = TvColors.TextSecondary,
                             fontSize = 14.sp
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvActionButton(
+                                text = "Endgültig löschen",
+                                isDanger = true,
+                                onClick = {
+                                    pendingDeleteRom = null
+                                    scope.launch {
+                                        saveManager.deleteAllForRom(rom.id)
+                                        runCatching { File(rom.localPath).delete() }
+                                        romDao.delete(rom)
+                                        savesRefreshTick++
+                                    }
+                                }
+                            )
+                            TvActionButton(
+                                text = "Abbrechen",
+                                isPrimary = true,
+                                modifier = Modifier.focusRequester(cancelFocusRequester),
+                                onClick = { pendingDeleteRom = null }
+                            )
+                        }
                     }
                 }
             }
