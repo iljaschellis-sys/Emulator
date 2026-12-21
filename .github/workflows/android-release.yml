@@ -87,18 +87,51 @@ jobs:
             echo "Kein Keystore-Secret gesetzt – nutze Standard-Debug-Signierung."
           fi
 
-      - name: Unit-Tests, Kotlin-Kompilierung & Debug + Release APK erstellen
+      - name: Kotlin kompilieren & Debug + Release APK erstellen
         working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle testDebugUnitTest assembleDebug assembleRelease \
+          set -o pipefail
+          if ! gradle assembleDebug assembleRelease \
             -PVERSION_NAME="${{ steps.version.outputs.name }}" \
             -PVERSION_CODE="${{ steps.version.outputs.code }}" \
             --no-daemon \
-            --stacktrace
+            --stacktrace 2>&1 | tee /tmp/gradle-build.log; then
+            {
+              echo "### APK-Build fehlgeschlagen"
+              echo '```text'
+              grep -E '^(e: |FAILURE:|> Task .* FAILED|\* What went wrong:|.*Exception|.*Error:)' /tmp/gradle-build.log | head -n 40 || tail -n 60 /tmp/gradle-build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^(e: |FAILURE:|> Task .* FAILED)' /tmp/gradle-build.log | head -n 10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+
+      - name: Unit-Tests ausführen
+        working-directory: android
+        run: |
+          set -o pipefail
+          if ! gradle testDebugUnitTest \
+            -PVERSION_NAME="${{ steps.version.outputs.name }}" \
+            -PVERSION_CODE="${{ steps.version.outputs.code }}" \
+            --no-daemon \
+            --stacktrace 2>&1 | tee /tmp/gradle-test.log; then
+            {
+              echo "### Unit-Tests fehlgeschlagen"
+              echo '```text'
+              grep -E '(FAILED|AssertionError|Exception|e: |FAILURE:)' /tmp/gradle-test.log | head -n 40 || tail -n 60 /tmp/gradle-test.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '(FAILED|AssertionError|e: |FAILURE:)' /tmp/gradle-test.log | head -n 10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: APKs für Release benennen
         run: |

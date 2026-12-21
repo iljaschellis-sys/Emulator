@@ -342,7 +342,9 @@ class RomImporter(
         var lastError: String? = null
 
         candidates.forEachIndexed { idx, file ->
-            onProgress(idx + 1, candidates.size, file.name)
+            withContext(Dispatchers.Main) {
+                onProgress(idx + 1, candidates.size, file.name)
+            }
             try {
                 file.inputStream().use { stream ->
                     val res = importFromStream(

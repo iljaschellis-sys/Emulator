@@ -890,15 +890,16 @@ fun MainTvApp() {
                                     isPrimary = true,
                                     fontSizeSp = 13,
                                     onClick = {
-                                        if (isImporting) return@TvActionButton
-                                        scope.launch {
-                                            isImporting = true
-                                            importStatusText = "Starte Massenimport aus ${currentBrowserDir.name}…"
-                                            importSummary = importer.importAllInFolder(currentBrowserDir) { cur, total, name ->
-                                                importStatusText = "Importiere $cur / $total: $name…"
+                                        if (!isImporting) {
+                                            scope.launch {
+                                                isImporting = true
+                                                importStatusText = "Starte Massenimport aus ${currentBrowserDir.name}…"
+                                                importSummary = importer.importAllInFolder(currentBrowserDir) { cur, total, name ->
+                                                    importStatusText = "Importiere $cur / $total: $name…"
+                                                }
+                                                importStatusText = null
+                                                isImporting = false
                                             }
-                                            importStatusText = null
-                                            isImporting = false
                                         }
                                     }
                                 )
@@ -1159,14 +1160,15 @@ fun MainTvApp() {
                                     isActive = true,
                                     fontSizeSp = 12,
                                     onClick = {
-                                        if (isBackingUp) return@TvActionButton
-                                        isBackingUp = true
-                                        backupStatusText = "Sichere Spielstände…"
-                                        scope.launch {
-                                            val res = saveManager.backupAllToExternal()
-                                            backupStatusText = res.errorMessage
-                                                ?: "✓ ${res.filesProcessed} Spielstände in FireNES-TV/Saves gesichert"
-                                            isBackingUp = false
+                                        if (!isBackingUp) {
+                                            isBackingUp = true
+                                            backupStatusText = "Sichere Spielstände…"
+                                            scope.launch {
+                                                val res = saveManager.backupAllToExternal()
+                                                backupStatusText = res.errorMessage
+                                                    ?: "✓ ${res.filesProcessed} Spielstände in FireNES-TV/Saves gesichert"
+                                                isBackingUp = false
+                                            }
                                         }
                                     }
                                 )
@@ -1174,15 +1176,16 @@ fun MainTvApp() {
                                     text = "Aus lokalem Backup wiederherstellen",
                                     fontSizeSp = 12,
                                     onClick = {
-                                        if (isBackingUp) return@TvActionButton
-                                        isBackingUp = true
-                                        backupStatusText = "Stelle Spielstände wieder her…"
-                                        scope.launch {
-                                            val res = saveManager.restoreAllFromExternal()
-                                            backupStatusText = res.errorMessage
-                                                ?: "✓ ${res.filesProcessed} Spielstände wiederhergestellt"
-                                            savesRefreshTick++
-                                            isBackingUp = false
+                                        if (!isBackingUp) {
+                                            isBackingUp = true
+                                            backupStatusText = "Stelle Spielstände wieder her…"
+                                            scope.launch {
+                                                val res = saveManager.restoreAllFromExternal()
+                                                backupStatusText = res.errorMessage
+                                                    ?: "✓ ${res.filesProcessed} Spielstände wiederhergestellt"
+                                                savesRefreshTick++
+                                                isBackingUp = false
+                                            }
                                         }
                                     }
                                 )
@@ -1336,21 +1339,22 @@ fun MainTvApp() {
                                     text = if (isCheckingUpdate) "Prüfe…" else "Nach Update suchen",
                                     isPrimary = updateInfo?.isNewer != true,
                                     onClick = {
-                                        if (isCheckingUpdate || isDownloadingUpdate) return@TvActionButton
-                                        isCheckingUpdate = true
-                                        updateStatus = "Suche nach neuer Version auf GitHub…"
-                                        scope.launch {
-                                            val res = AppUpdater.checkForUpdate()
-                                            isCheckingUpdate = false
-                                            res.onSuccess { info ->
-                                                updateInfo = info
-                                                updateStatus = if (info.isNewer) {
-                                                    "Neue Version verfügbar: ${info.tagName}"
-                                                } else {
-                                                    "Du nutzt bereits die aktuelle Version (${info.tagName})."
+                                        if (!isCheckingUpdate && !isDownloadingUpdate) {
+                                            isCheckingUpdate = true
+                                            updateStatus = "Suche nach neuer Version auf GitHub…"
+                                            scope.launch {
+                                                val res = AppUpdater.checkForUpdate()
+                                                isCheckingUpdate = false
+                                                res.onSuccess { info ->
+                                                    updateInfo = info
+                                                    updateStatus = if (info.isNewer) {
+                                                        "Neue Version verfügbar: ${info.tagName}"
+                                                    } else {
+                                                        "Du nutzt bereits die aktuelle Version (${info.tagName})."
+                                                    }
+                                                }.onFailure { err ->
+                                                    updateStatus = "Update-Prüfung fehlgeschlagen: ${err.localizedMessage ?: "Keine Verbindung"}"
                                                 }
-                                            }.onFailure { err ->
-                                                updateStatus = "Update-Prüfung fehlgeschlagen: ${err.localizedMessage ?: "Keine Verbindung"}"
                                             }
                                         }
                                     }
@@ -1365,23 +1369,23 @@ fun MainTvApp() {
                                             if (!AppUpdater.canRequestPackageInstalls(context)) {
                                                 updateStatus = "Bitte erlaube „Unbekannte Apps installieren“ für FireNES TV und klicke danach erneut."
                                                 AppUpdater.openInstallPermissionSettings(context)
-                                                return@TvActionButton
-                                            }
-                                            isDownloadingUpdate = true
-                                            downloadProgress = 0
-                                            updateStatus = "Lade ${info.tagName} herunter…"
-                                            scope.launch {
-                                                val dl = AppUpdater.downloadApk(context, info.downloadUrl) { pct ->
-                                                    downloadProgress = pct
-                                                }
-                                                isDownloadingUpdate = false
-                                                dl.onSuccess { apk ->
-                                                    updateStatus = "Starte Installation von ${info.tagName}…"
-                                                    AppUpdater.launchInstaller(context, apk).onFailure { err ->
-                                                        updateStatus = "Installer konnte nicht geöffnet werden: ${err.localizedMessage ?: "Fehler"}"
+                                            } else {
+                                                isDownloadingUpdate = true
+                                                downloadProgress = 0
+                                                updateStatus = "Lade ${info.tagName} herunter…"
+                                                scope.launch {
+                                                    val dl = AppUpdater.downloadApk(context, info.downloadUrl) { pct ->
+                                                        downloadProgress = pct
                                                     }
-                                                }.onFailure { err ->
-                                                    updateStatus = "Download fehlgeschlagen: ${err.localizedMessage ?: "Fehler"}"
+                                                    isDownloadingUpdate = false
+                                                    dl.onSuccess { apk ->
+                                                        updateStatus = "Starte Installation von ${info.tagName}…"
+                                                        AppUpdater.launchInstaller(context, apk).onFailure { err ->
+                                                            updateStatus = "Installer konnte nicht geöffnet werden: ${err.localizedMessage ?: "Fehler"}"
+                                                        }
+                                                    }.onFailure { err ->
+                                                        updateStatus = "Download fehlgeschlagen: ${err.localizedMessage ?: "Fehler"}"
+                                                    }
                                                 }
                                             }
                                         }

@@ -107,6 +107,7 @@ fun TvActionButton(
     }
 }
 
+@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvInfoRow(label: String, value: String, valueColor: Color = TvColors.TextPrimary) {
     Row(
