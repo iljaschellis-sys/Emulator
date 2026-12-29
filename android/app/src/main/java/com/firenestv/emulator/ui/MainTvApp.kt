@@ -77,6 +77,7 @@ import com.firenestv.emulator.data.TvVideoFilter
 import com.firenestv.emulator.emulator.NesEmulatorScreen
 import com.firenestv.emulator.input.EmulatorInputBridge
 import com.firenestv.emulator.input.GamepadMapper
+import com.firenestv.emulator.rom.CoverArtManager
 import com.firenestv.emulator.rom.RomImportSummary
 import com.firenestv.emulator.rom.RomImporter
 import com.firenestv.emulator.update.AppUpdater
@@ -118,13 +119,14 @@ private fun formatDateShort(ts: Long?): String {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-fun MainTvApp() {
+fun MainTvApp(onExitApp: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val db = remember { AppDatabase.getInstance(context) }
     val romDao = remember { db.romDao() }
     val importer = remember { RomImporter(context, romDao) }
     val saveManager = remember { SaveStateManager(context) }
+    val coverManager = remember { CoverArtManager(context) }
     val settingsRepo = remember { SettingsRepository(context) }
 
     val allRoms by romDao.observeAllByName().collectAsState(initial = emptyList())
@@ -140,7 +142,11 @@ fun MainTvApp() {
     var searchQuery by remember { mutableStateOf("") }
     var selectedDetailRomId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteRom by remember { mutableStateOf<RomEntity?>(null) }
+    var pendingExitApp by remember { mutableStateOf(false) }
     var savesRefreshTick by remember { mutableStateOf(0) }
+    var coverRefreshTick by remember { mutableStateOf(0) }
+    var isFetchingCovers by remember { mutableStateOf(false) }
+    var coverStatusText by remember { mutableStateOf<String?>(null) }
     var importSummary by remember { mutableStateOf<RomImportSummary?>(null) }
     var importStatusText by remember { mutableStateOf<String?>(null) }
     var isImporting by remember { mutableStateOf(false) }
@@ -205,6 +211,28 @@ fun MainTvApp() {
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    // Automatically download missing NES boxart covers for existing & newly imported ROMs
+    LaunchedEffect(allRoms.size) {
+        if (allRoms.isEmpty() || isFetchingCovers) return@LaunchedEffect
+        isFetchingCovers = true
+        val summary = coverManager.fetchMissingCovers(
+            roms = allRoms,
+            forceRetry = false,
+            onProgress = { cur, total, title ->
+                coverStatusText = "Lade Cover $cur / $total: $title…"
+            },
+            onCoverUpdated = {
+                coverRefreshTick++
+            }
+        )
+        coverStatusText = when {
+            summary.errorMessage != null -> summary.errorMessage
+            summary.downloadedCount > 0 -> "✓ ${summary.downloadedCount} Cover-Bild(er) automatisch geladen"
+            else -> null
+        }
+        isFetchingCovers = false
     }
 
     // Interactive key remapping capture for Fire TV Remote & Bluetooth/USB Gamepads
@@ -430,6 +458,16 @@ fun MainTvApp() {
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                TvActionButton(
+                    text = "App beenden",
+                    isDanger = true,
+                    fontSizeSp = 15,
+                    onClick = { pendingExitApp = true },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             Column(
@@ -504,6 +542,9 @@ fun MainTvApp() {
                     val heroLatestSave = remember(heroRom?.id, savesRefreshTick) {
                         heroRom?.let { saveManager.getLatestSlot(it.id, it.sha256) }
                     }
+                    val heroCoverBitmap = remember(heroRom?.id, coverRefreshTick) {
+                        heroRom?.let { coverManager.loadCoverBitmap(coverManager.getCoverPath(it.id)) }
+                    }
 
                     Column(
                         modifier = Modifier.fillMaxSize(),
@@ -522,9 +563,25 @@ fun MainTvApp() {
                                     )
                                     .border(1.dp, Color(0x3ADC2626), RoundedCornerShape(18.dp))
                                     .padding(horizontal = 24.dp, vertical = 18.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(18.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (heroCoverBitmap != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 76.dp, height = 104.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFF0D1118)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Image(
+                                            bitmap = heroCoverBitmap.asImageBitmap(),
+                                            contentDescription = heroRom.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
                                 Column(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -740,6 +797,9 @@ fun MainTvApp() {
                                     val latestSave = remember(rom.id, savesRefreshTick) {
                                         saveManager.getLatestSlot(rom.id, rom.sha256)
                                     }
+                                    val coverBitmap = remember(rom.id, coverRefreshTick) {
+                                        coverManager.loadCoverBitmap(coverManager.getCoverPath(rom.id))
+                                    }
                                     val latestThumb = remember(latestSave?.thumbnailPath) {
                                         saveManager.loadThumbnailBitmap(latestSave?.thumbnailPath)
                                     }
@@ -751,11 +811,11 @@ fun MainTvApp() {
                                             .padding(14.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        // Cover Preview (shows real save-state screenshot if present, otherwise clean cartridge banner)
+                                        // Cover Preview: online boxart first, then save-state screenshot, then cartridge gradient
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(82.dp)
+                                                .height(112.dp)
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .background(
                                                     Brush.linearGradient(
@@ -764,23 +824,35 @@ fun MainTvApp() {
                                                 ),
                                             contentAlignment = Alignment.BottomStart
                                         ) {
-                                            if (latestThumb != null) {
-                                                Image(
-                                                    bitmap = latestThumb.asImageBitmap(),
-                                                    contentDescription = rom.title,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .background(
-                                                            Brush.verticalGradient(
-                                                                listOf(Color.Transparent, Color(0xB00B0D11))
-                                                            )
-                                                        )
-                                                )
+                                            when {
+                                                coverBitmap != null -> {
+                                                    Image(
+                                                        bitmap = coverBitmap.asImageBitmap(),
+                                                        contentDescription = rom.title,
+                                                        contentScale = ContentScale.Fit,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .padding(4.dp)
+                                                    )
+                                                }
+                                                latestThumb != null -> {
+                                                    Image(
+                                                        bitmap = latestThumb.asImageBitmap(),
+                                                        contentDescription = rom.title,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                }
                                             }
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(
+                                                        Brush.verticalGradient(
+                                                            listOf(Color.Transparent, Color(0xB00B0D11))
+                                                        )
+                                                    )
+                                            )
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -1116,6 +1188,47 @@ fun MainTvApp() {
                                     fontSizeSp = 13,
                                     onClick = { scope.launch { settingsRepo.update { it.copy(showControlsHint = !it.showControlsHint) } } }
                                 )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TvActionButton(
+                                    text = if (isFetchingCovers) "Lade Cover…" else "Cover-Bilder aus Internet aktualisieren",
+                                    isActive = true,
+                                    fontSizeSp = 12,
+                                    onClick = {
+                                        if (!isFetchingCovers && allRoms.isNotEmpty()) {
+                                            isFetchingCovers = true
+                                            coverStatusText = "Suche fehlende NES-Cover…"
+                                            scope.launch {
+                                                val res = coverManager.fetchMissingCovers(
+                                                    roms = allRoms,
+                                                    forceRetry = true,
+                                                    onProgress = { cur, total, title ->
+                                                        coverStatusText = "Lade Cover $cur / $total: $title…"
+                                                    },
+                                                    onCoverUpdated = {
+                                                        coverRefreshTick++
+                                                    }
+                                                )
+                                                coverStatusText = res.errorMessage ?: when {
+                                                    res.downloadedCount > 0 -> "✓ ${res.downloadedCount} Cover geladen (${res.notFoundCount} ohne Treffer)"
+                                                    res.notFoundCount > 0 -> "Keine passenden Cover gefunden (${res.notFoundCount} ohne Treffer)"
+                                                    else -> "Alle Spiele haben bereits ein Cover-Bild"
+                                                }
+                                                isFetchingCovers = false
+                                            }
+                                        }
+                                    }
+                                )
+                                coverStatusText?.let { msg ->
+                                    Text(
+                                        text = msg,
+                                        color = if (msg.startsWith("✓")) TvColors.Success else TvColors.Warning,
+                                        fontSize = 12.sp
+                                    )
+                                }
                             }
                         }
 
@@ -1457,9 +1570,29 @@ fun MainTvApp() {
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
                             verticalAlignment = Alignment.Top
                         ) {
+                            val detailCover = remember(rom.id, coverRefreshTick) {
+                                coverManager.loadCoverBitmap(coverManager.getCoverPath(rom.id))
+                            }
+                            if (detailCover != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 110.dp, height = 150.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF0D1118))
+                                        .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = detailCover.asImageBitmap(),
+                                        contentDescription = rom.title,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize().padding(4.dp)
+                                    )
+                                }
+                            }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(text = rom.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                                 Text(text = rom.fileName, color = TvColors.TextMuted, fontSize = 12.sp)
@@ -1618,9 +1751,11 @@ fun MainTvApp() {
                                     pendingDeleteRom = null
                                     scope.launch {
                                         saveManager.deleteAllForRom(rom.id, keepExternalBackup = true)
+                                        coverManager.deleteCoverForRom(rom.id)
                                         runCatching { File(rom.localPath).delete() }
                                         romDao.delete(rom)
                                         savesRefreshTick++
+                                        coverRefreshTick++
                                     }
                                 }
                             )
@@ -1629,6 +1764,53 @@ fun MainTvApp() {
                                 isPrimary = true,
                                 modifier = Modifier.focusRequester(cancelFocusRequester),
                                 onClick = { pendingDeleteRom = null }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Explicit Fire TV App Exit confirmation overlay
+            if (pendingExitApp) {
+                val exitConfirmFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    delay(60)
+                    runCatching { exitConfirmFocus.requestFocus() }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xD90B0D11)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth(0.55f)
+                            .background(TvColors.Card, RoundedCornerShape(18.dp))
+                            .border(1.dp, TvColors.Danger, RoundedCornerShape(18.dp))
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text(text = "FireNES TV beenden?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Die App wird vollständig geschlossen. Alle gespeicherten Spielstände bleiben erhalten.",
+                            color = TvColors.TextSecondary,
+                            fontSize = 14.sp
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvActionButton(
+                                text = "Jetzt beenden",
+                                isDanger = true,
+                                modifier = Modifier.focusRequester(exitConfirmFocus),
+                                onClick = {
+                                    pendingExitApp = false
+                                    onExitApp()
+                                }
+                            )
+                            TvActionButton(
+                                text = "Abbrechen",
+                                isPrimary = true,
+                                onClick = { pendingExitApp = false }
                             )
                         }
                     }

@@ -27,7 +27,15 @@ class MainActivity : ComponentActivity() {
         controllerMonitor = ControllerMonitor(this).also { it.start() }
 
         setContent {
-            MainTvApp()
+            MainTvApp(
+                onExitApp = {
+                    runCatching {
+                        finishAndRemoveTask()
+                    }.onFailure {
+                        finishAffinity()
+                    }
+                }
+            )
         }
     }
 
