@@ -154,10 +154,11 @@ class ControllerMonitor(context: Context) {
 
     fun refresh() {
         val mgr = inputManager ?: return
-        val devices = runCatching {
+        val devices: List<InputDevice> = runCatching {
             mgr.inputDeviceIds
-                .mapNotNull { id -> mgr.getInputDevice(id) }
-                .filter { device ->
+                .toList()
+                .mapNotNull { id: Int -> mgr.getInputDevice(id) }
+                .filter { device: InputDevice ->
                     !device.isVirtual &&
                         device.id > 0 &&
                         (
@@ -165,7 +166,7 @@ class ControllerMonitor(context: Context) {
                                 (device.sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                             )
                 }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList<InputDevice>())
 
         EmulatorInputBridge.playerAssigner.syncDevices(devices.map { it.id })
 

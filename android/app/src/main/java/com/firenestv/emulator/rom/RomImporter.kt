@@ -314,17 +314,17 @@ class RomImporter(
         dir: File,
         onProgress: (current: Int, total: Int, fileName: String) -> Unit = { _, _, _ -> }
     ): RomImportSummary = withContext(Dispatchers.IO) {
-        val candidates = runCatching {
+        val candidates: List<File> = runCatching {
             dir.listFiles()
-                ?.filter {
-                    it.isFile && it.canRead() && (
-                        it.name.lowercase().endsWith(".zip") ||
-                            it.name.lowercase().endsWith(".nes")
+                ?.filter { file: File ->
+                    file.isFile && file.canRead() && (
+                        file.name.lowercase().endsWith(".zip") ||
+                            file.name.lowercase().endsWith(".nes")
                         )
                 }
-                ?.sortedBy { it.name.lowercase() }
+                ?.sortedBy { file: File -> file.name.lowercase() }
                 .orEmpty()
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList<File>())
 
         if (candidates.isEmpty()) {
             return@withContext RomImportSummary(
