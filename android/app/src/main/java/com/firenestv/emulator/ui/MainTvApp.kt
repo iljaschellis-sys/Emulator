@@ -119,7 +119,11 @@ private fun formatDateShort(ts: Long?): String {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-fun MainTvApp(onExitApp: () -> Unit = {}) {
+fun MainTvApp(
+    lastCrashReport: String? = null,
+    onDismissCrashReport: () -> Unit = {},
+    onExitApp: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val db = remember { AppDatabase.getInstance(context) }
@@ -143,6 +147,7 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
     var selectedDetailRomId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteRom by remember { mutableStateOf<RomEntity?>(null) }
     var pendingExitApp by remember { mutableStateOf(false) }
+    var activeCrashReport by remember(lastCrashReport) { mutableStateOf(lastCrashReport) }
     var savesRefreshTick by remember { mutableStateOf(0) }
     var coverRefreshTick by remember { mutableStateOf(0) }
     var isFetchingCovers by remember { mutableStateOf(false) }
@@ -164,9 +169,10 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
     // Built-in Fire TV File Browser state
     var currentBrowserDir by remember {
         mutableStateOf<File>(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                ?: Environment.getExternalStorageDirectory()
-                ?: importer.appExternalImportDir
+            runCatching {
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    ?: Environment.getExternalStorageDirectory()
+            }.getOrNull() ?: importer.appExternalImportDir
         )
     }
     var browserRefreshTick by remember { mutableStateOf(0) }
@@ -184,7 +190,7 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
 
     fun startRom(rom: RomEntity, explicitSlot: Int? = null) {
         val targetSlot = explicitSlot ?: if (settings.autoLoadLatest) {
-            saveManager.getLatestSlot(rom.id, rom.sha256)?.slot
+            runCatching { saveManager.getLatestSlot(rom.id, rom.sha256)?.slot }.getOrNull()
         } else {
             null
         }
@@ -216,23 +222,31 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
     // Automatically download missing NES boxart covers for existing & newly imported ROMs
     LaunchedEffect(allRoms.size) {
         if (allRoms.isEmpty() || isFetchingCovers) return@LaunchedEffect
+        delay(1200)
         isFetchingCovers = true
-        val summary = coverManager.fetchMissingCovers(
-            roms = allRoms,
-            forceRetry = false,
-            onProgress = { cur, total, title ->
-                coverStatusText = "Lade Cover $cur / $total: $title…"
-            },
-            onCoverUpdated = {
-                coverRefreshTick++
+        try {
+            val summary = coverManager.fetchMissingCovers(
+                roms = allRoms,
+                forceRetry = false,
+                onProgress = { cur, total, title ->
+                    coverStatusText = "Lade Cover $cur / $total: $title…"
+                },
+                onCoverUpdated = {
+                    coverRefreshTick++
+                }
+            )
+            coverStatusText = when {
+                summary.errorMessage != null -> summary.errorMessage
+                summary.downloadedCount > 0 -> "✓ ${summary.downloadedCount} Cover-Bild(er) automatisch geladen"
+                else -> null
             }
-        )
-        coverStatusText = when {
-            summary.errorMessage != null -> summary.errorMessage
-            summary.downloadedCount > 0 -> "✓ ${summary.downloadedCount} Cover-Bild(er) automatisch geladen"
-            else -> null
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            coverStatusText = "Cover-Download pausiert: ${t.localizedMessage ?: "Netzwerkfehler"}"
+        } finally {
+            isFetchingCovers = false
         }
-        isFetchingCovers = false
     }
 
     // Interactive key remapping capture for Fire TV Remote & Bluetooth/USB Gamepads
@@ -397,9 +411,14 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                 .fillMaxHeight()
                 .background(TvColors.Sidebar)
                 .padding(horizontal = 20.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -540,10 +559,10 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                         recentRoms.firstOrNull() ?: allRoms.firstOrNull()
                     }
                     val heroLatestSave = remember(heroRom?.id, savesRefreshTick) {
-                        heroRom?.let { saveManager.getLatestSlot(it.id, it.sha256) }
+                        heroRom?.let { runCatching { saveManager.getLatestSlot(it.id, it.sha256) }.getOrNull() }
                     }
                     val heroCoverBitmap = remember(heroRom?.id, coverRefreshTick) {
-                        heroRom?.let { coverManager.loadCoverBitmap(coverManager.getCoverPath(it.id)) }
+                        heroRom?.let { runCatching { coverManager.loadCoverBitmap(coverManager.getCoverPath(it.id)) }.getOrNull() }
                     }
 
                     Column(
@@ -650,7 +669,7 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     items(recentRoms.take(8), key = { "carousel_${it.id}" }) { rom ->
                                         val latest = remember(rom.id, savesRefreshTick) {
-                                            saveManager.getLatestSlot(rom.id, rom.sha256)
+                                            runCatching { saveManager.getLatestSlot(rom.id, rom.sha256) }.getOrNull()
                                         }
                                         Column(
                                             modifier = Modifier
@@ -795,13 +814,13 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                             ) {
                                 gridItems(filteredAndSorted, key = { it.id }) { rom ->
                                     val latestSave = remember(rom.id, savesRefreshTick) {
-                                        saveManager.getLatestSlot(rom.id, rom.sha256)
+                                        runCatching { saveManager.getLatestSlot(rom.id, rom.sha256) }.getOrNull()
                                     }
                                     val coverBitmap = remember(rom.id, coverRefreshTick) {
-                                        coverManager.loadCoverBitmap(coverManager.getCoverPath(rom.id))
+                                        runCatching { coverManager.loadCoverBitmap(coverManager.getCoverPath(rom.id)) }.getOrNull()
                                     }
                                     val latestThumb = remember(latestSave?.thumbnailPath) {
-                                        saveManager.loadThumbnailBitmap(latestSave?.thumbnailPath)
+                                        runCatching { saveManager.loadThumbnailBitmap(latestSave?.thumbnailPath) }.getOrNull()
                                     }
 
                                     Column(
@@ -1202,22 +1221,29 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                                             isFetchingCovers = true
                                             coverStatusText = "Suche fehlende NES-Cover…"
                                             scope.launch {
-                                                val res = coverManager.fetchMissingCovers(
-                                                    roms = allRoms,
-                                                    forceRetry = true,
-                                                    onProgress = { cur, total, title ->
-                                                        coverStatusText = "Lade Cover $cur / $total: $title…"
-                                                    },
-                                                    onCoverUpdated = {
-                                                        coverRefreshTick++
+                                                try {
+                                                    val res = coverManager.fetchMissingCovers(
+                                                        roms = allRoms,
+                                                        forceRetry = true,
+                                                        onProgress = { cur, total, title ->
+                                                            coverStatusText = "Lade Cover $cur / $total: $title…"
+                                                        },
+                                                        onCoverUpdated = {
+                                                            coverRefreshTick++
+                                                        }
+                                                    )
+                                                    coverStatusText = res.errorMessage ?: when {
+                                                        res.downloadedCount > 0 -> "✓ ${res.downloadedCount} Cover geladen (${res.notFoundCount} ohne Treffer)"
+                                                        res.notFoundCount > 0 -> "Keine passenden Cover gefunden (${res.notFoundCount} ohne Treffer)"
+                                                        else -> "Alle Spiele haben bereits ein Cover-Bild"
                                                     }
-                                                )
-                                                coverStatusText = res.errorMessage ?: when {
-                                                    res.downloadedCount > 0 -> "✓ ${res.downloadedCount} Cover geladen (${res.notFoundCount} ohne Treffer)"
-                                                    res.notFoundCount > 0 -> "Keine passenden Cover gefunden (${res.notFoundCount} ohne Treffer)"
-                                                    else -> "Alle Spiele haben bereits ein Cover-Bild"
+                                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                    throw ce
+                                                } catch (t: Throwable) {
+                                                    coverStatusText = "Cover-Download fehlgeschlagen: ${t.localizedMessage ?: "Netzwerkfehler"}"
+                                                } finally {
+                                                    isFetchingCovers = false
                                                 }
-                                                isFetchingCovers = false
                                             }
                                         }
                                     }
@@ -1545,7 +1571,8 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
             val detailRom = selectedDetailRomId?.let { id -> allRoms.find { it.id == id } }
             detailRom?.let { rom ->
                 val detailSlots = remember(rom.id, savesRefreshTick) {
-                    saveManager.listSlots(rom.id, rom.sha256)
+                    runCatching { saveManager.listSlots(rom.id, rom.sha256) }
+                        .getOrDefault(emptyList<com.firenestv.emulator.data.SaveSlotInfo>())
                 }
                 val closeFocus = remember(rom.id) { FocusRequester() }
                 LaunchedEffect(rom.id) {
@@ -1574,7 +1601,7 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                             verticalAlignment = Alignment.Top
                         ) {
                             val detailCover = remember(rom.id, coverRefreshTick) {
-                                coverManager.loadCoverBitmap(coverManager.getCoverPath(rom.id))
+                                runCatching { coverManager.loadCoverBitmap(coverManager.getCoverPath(rom.id)) }.getOrNull()
                             }
                             if (detailCover != null) {
                                 Box(
@@ -1811,6 +1838,68 @@ fun MainTvApp(onExitApp: () -> Unit = {}) {
                                 text = "Abbrechen",
                                 isPrimary = true,
                                 onClick = { pendingExitApp = false }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // On-screen crash report overlay so any Fire OS crash shows the exact cause on next launch
+            activeCrashReport?.let { report ->
+                val dismissFocus = remember { FocusRequester() }
+                LaunchedEffect(report) {
+                    delay(80)
+                    runCatching { dismissFocus.requestFocus() }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xEB0B0D11)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth(0.84f)
+                            .background(TvColors.Card, RoundedCornerShape(18.dp))
+                            .border(1.dp, TvColors.Danger, RoundedCornerShape(18.dp))
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "Fehlerbericht vom letzten Absturz",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Falls die App erneut geschlossen wurde, sende bitte ein Foto dieser Meldung:",
+                            color = TvColors.TextSecondary,
+                            fontSize = 13.sp
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(200.dp)
+                                .background(Color(0xFF0A0D12), RoundedCornerShape(10.dp))
+                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(10.dp))
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = report,
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 11.sp
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvActionButton(
+                                text = "Schließen & Weiter",
+                                isPrimary = true,
+                                modifier = Modifier.focusRequester(dismissFocus),
+                                onClick = {
+                                    activeCrashReport = null
+                                    onDismissCrashReport()
+                                }
                             )
                         }
                     }

@@ -144,7 +144,7 @@ class ControllerMonitor(context: Context) {
     }
 
     fun start() {
-        refresh()
+        runCatching { refresh() }
         runCatching { inputManager?.registerInputDeviceListener(listener, null) }
     }
 
@@ -153,33 +153,35 @@ class ControllerMonitor(context: Context) {
     }
 
     fun refresh() {
-        val mgr = inputManager ?: return
-        val devices: List<InputDevice> = runCatching {
-            mgr.inputDeviceIds
-                .toList()
-                .mapNotNull { id: Int -> mgr.getInputDevice(id) }
-                .filter { device: InputDevice ->
-                    !device.isVirtual &&
-                        device.id > 0 &&
-                        (
-                            (device.sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-                                (device.sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
-                            )
-                }
-        }.getOrDefault(emptyList<InputDevice>())
+        runCatching {
+            val mgr = inputManager ?: return@runCatching
+            val devices: List<InputDevice> = runCatching {
+                mgr.inputDeviceIds
+                    .toList()
+                    .mapNotNull { id: Int -> mgr.getInputDevice(id) }
+                    .filter { device: InputDevice ->
+                        !device.isVirtual &&
+                            device.id > 0 &&
+                            (
+                                (device.sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                                    (device.sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                                )
+                    }
+            }.getOrDefault(emptyList<InputDevice>())
 
-        EmulatorInputBridge.playerAssigner.syncDevices(devices.map { it.id })
+            EmulatorInputBridge.playerAssigner.syncDevices(devices.map { it.id })
 
-        val detected = devices.map { device ->
-            ConnectedControllerInfo(
-                id = device.id,
-                name = device.name?.trim().orEmpty().ifEmpty { "Gamepad #${device.id}" },
-                kind = classifyController(device.name.orEmpty()),
-                playerSlot = EmulatorInputBridge.playerAssigner.assignedSlotOf(device.id)
-            )
-        }.sortedBy { if (it.playerSlot >= 0) it.playerSlot else 99 }
+            val detected = devices.map { device ->
+                ConnectedControllerInfo(
+                    id = device.id,
+                    name = device.name?.trim().orEmpty().ifEmpty { "Gamepad #${device.id}" },
+                    kind = classifyController(device.name.orEmpty()),
+                    playerSlot = EmulatorInputBridge.playerAssigner.assignedSlotOf(device.id)
+                )
+            }.sortedBy { if (it.playerSlot >= 0) it.playerSlot else 99 }
 
-        EmulatorInputBridge.updateControllers(detected)
+            EmulatorInputBridge.updateControllers(detected)
+        }
     }
 
     private fun classifyController(name: String): String {

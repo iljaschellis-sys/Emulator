@@ -169,56 +169,69 @@ class SaveStateManager(private val context: Context) {
     }
 
     fun listSlots(romId: String, expectedRomSha256: String? = null): List<SaveSlotInfo> {
-        val intDir = internalDirForRom(romId)
-        val extDir = externalDirForRom(romId)
+        return runCatching {
+            val intDir = internalDirForRom(romId)
+            val extDir = externalDirForRom(romId)
 
-        return slotRange.map { slot ->
-            val intState = stateFile(intDir, slot)
-            val intBak = backupFile(intDir, slot)
-            val extState = stateFile(extDir, slot)
+            slotRange.map { slot ->
+                val intState = stateFile(intDir, slot)
+                val intBak = backupFile(intDir, slot)
+                val extState = stateFile(extDir, slot)
 
-            val hasInt = intState.exists() && intState.length() > 0L
-            val hasBak = intBak.exists() && intBak.length() > 0L
-            val hasExt = runCatching { extState.exists() && extState.length() > 0L }.getOrDefault(false)
+                val hasInt = intState.exists() && intState.length() > 0L
+                val hasBak = intBak.exists() && intBak.length() > 0L
+                val hasExt = runCatching { extState.exists() && extState.length() > 0L }.getOrDefault(false)
 
-            // Automatically restore slot from persistent external storage if internal copy is missing
-            if (!hasInt && !hasBak && hasExt) {
-                copySlotFiles(extDir, intDir, slot)
+                // Automatically restore slot from persistent external storage if internal copy is missing
+                if (!hasInt && !hasBak && hasExt) {
+                    copySlotFiles(extDir, intDir, slot)
+                }
+
+                val finalInt = stateFile(intDir, slot)
+                val activeFile = when {
+                    finalInt.exists() && finalInt.length() > 0L -> finalInt
+                    hasBak -> intBak
+                    hasExt -> extState
+                    else -> null
+                }
+
+                if (activeFile != null) {
+                    val metaRaw = runCatching {
+                        val mInt = metaFile(intDir, slot)
+                        val mExt = metaFile(extDir, slot)
+                        when {
+                            mInt.exists() -> mInt.readText()
+                            mExt.exists() -> mExt.readText()
+                            else -> null
+                        }
+                    }.getOrNull()
+                    val meta = SaveSlotMetaCodec.decode(metaRaw)
+                    val thumb = thumbFile(intDir, slot).takeIf { it.exists() && it.length() > 0L }
+                        ?: thumbFile(extDir, slot).takeIf { it.exists() && it.length() > 0L }
+
+                    SaveSlotInfo(
+                        slot = slot,
+                        exists = true,
+                        savedAtMillis = meta?.savedAtMillis ?: activeFile.lastModified(),
+                        sizeBytes = activeFile.length(),
+                        hasBackup = hasBak,
+                        thumbnailPath = thumb?.absolutePath,
+                        isCompatible = SaveSlotMetaCodec.isCompatible(meta, expectedRomSha256),
+                        storedExternally = hasExt
+                    )
+                } else {
+                    SaveSlotInfo(
+                        slot = slot,
+                        exists = false,
+                        savedAtMillis = 0L,
+                        sizeBytes = 0L,
+                        hasBackup = false,
+                        storedExternally = false
+                    )
+                }
             }
-
-            val finalInt = stateFile(intDir, slot)
-            val activeFile = when {
-                finalInt.exists() && finalInt.length() > 0L -> finalInt
-                hasBak -> intBak
-                hasExt -> extState
-                else -> null
-            }
-
-            if (activeFile != null) {
-                val metaRaw = runCatching {
-                    val mInt = metaFile(intDir, slot)
-                    val mExt = metaFile(extDir, slot)
-                    when {
-                        mInt.exists() -> mInt.readText()
-                        mExt.exists() -> mExt.readText()
-                        else -> null
-                    }
-                }.getOrNull()
-                val meta = SaveSlotMetaCodec.decode(metaRaw)
-                val thumb = thumbFile(intDir, slot).takeIf { it.exists() && it.length() > 0L }
-                    ?: thumbFile(extDir, slot).takeIf { it.exists() && it.length() > 0L }
-
-                SaveSlotInfo(
-                    slot = slot,
-                    exists = true,
-                    savedAtMillis = meta?.savedAtMillis ?: activeFile.lastModified(),
-                    sizeBytes = activeFile.length(),
-                    hasBackup = hasBak,
-                    thumbnailPath = thumb?.absolutePath,
-                    isCompatible = SaveSlotMetaCodec.isCompatible(meta, expectedRomSha256),
-                    storedExternally = hasExt
-                )
-            } else {
+        }.getOrElse {
+            slotRange.map { slot ->
                 SaveSlotInfo(
                     slot = slot,
                     exists = false,

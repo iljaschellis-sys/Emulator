@@ -3,6 +3,7 @@ package com.firenestv.emulator.rom
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import com.firenestv.emulator.data.RomEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -205,24 +206,42 @@ class CoverArtManager(private val context: Context) {
         File(coversDir, "_nes_boxarts_index.txt")
     }
 
+    private val bitmapCache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
     private fun coverFile(romId: String): File = File(coversDir, "$romId.jpg")
     private fun missFile(romId: String): File = File(coversDir, "$romId.miss")
 
     fun getCoverPath(romId: String): String? {
-        val f = coverFile(romId)
-        return if (f.exists() && f.length() > 0L) f.absolutePath else null
+        return runCatching {
+            val f = coverFile(romId)
+            if (f.exists() && f.length() > 0L) f.absolutePath else null
+        }.getOrNull()
     }
 
     fun loadCoverBitmap(path: String?): Bitmap? {
         if (path.isNullOrBlank()) return null
         return runCatching {
+            val cached = bitmapCache.get(path)
+            if (cached != null && !cached.isRecycled) return@runCatching cached
             val f = File(path)
-            if (f.exists() && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath) else null
+            if (!f.exists() || f.length() <= 0L) return@runCatching null
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val decoded = BitmapFactory.decodeFile(f.absolutePath, opts) ?: return@runCatching null
+            bitmapCache.put(path, decoded)
+            decoded
         }.getOrNull()
     }
 
     fun deleteCoverForRom(romId: String) {
-        runCatching { coverFile(romId).delete() }
+        runCatching {
+            val f = coverFile(romId)
+            bitmapCache.remove(f.absolutePath)
+            f.delete()
+        }
         runCatching { missFile(romId).delete() }
     }
 
@@ -235,7 +254,7 @@ class CoverArtManager(private val context: Context) {
     }
 
     private fun shouldAttemptFetch(romId: String, forceRetry: Boolean): Boolean {
-        if (coverFile(romId).let { it.exists() && it.length() > 0L }) return false
+        if (getCoverPath(romId) != null) return false
         if (forceRetry) return true
         val miss = missFile(romId)
         if (!miss.exists()) return true
@@ -265,8 +284,15 @@ class CoverArtManager(private val context: Context) {
         return try {
             val code = conn.responseCode
             check(code in 200..299) { "Cover-Index HTTP $code" }
-            val html = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            val parsed = CoverMatcher.parseDirectoryIndex(html)
+            val parsed = ArrayList<String>(4096)
+            conn.inputStream.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
+                lines.forEach { line: String ->
+                    if (line.contains(".png\"", ignoreCase = true)) {
+                        val lineMatches = CoverMatcher.parseDirectoryIndex(line)
+                        if (lineMatches.isNotEmpty()) parsed.addAll(lineMatches)
+                    }
+                }
+            }
             if (parsed.isNotEmpty()) {
                 runCatching {
                     indexCacheFile.writeText(parsed.joinToString("\n"))
