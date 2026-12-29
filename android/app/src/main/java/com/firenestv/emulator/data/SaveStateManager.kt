@@ -1,9 +1,14 @@
 package com.firenestv.emulator.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -114,23 +119,215 @@ class SaveStateManager(private val context: Context) {
     }
 
     val persistentExternalRoot: File by lazy {
-        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-            ?: Environment.getExternalStorageDirectory()
+        val docs = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                ?: Environment.getExternalStorageDirectory()
+        }.getOrNull() ?: File(context.getExternalFilesDir(null) ?: context.filesDir, "Documents")
         File(docs, "FireNES-TV/Saves")
     }
 
-    fun isExternalBackupWritable(): Boolean {
-        return runCatching {
-            if (!persistentExternalRoot.exists()) {
-                persistentExternalRoot.mkdirs()
+    val fallbackDownloadRoot: File by lazy {
+        val dl = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?: Environment.getExternalStorageDirectory()
+        }.getOrNull() ?: File(context.getExternalFilesDir(null) ?: context.filesDir, "Download")
+        File(dl, "FireNES-TV/Saves")
+    }
+
+    private fun testDirectRootWritable(dir: File): String? {
+        return try {
+            if (!dir.exists() && !dir.mkdirs()) {
+                return "Ordner konnte nicht erstellt werden (${dir.absolutePath})"
             }
-            if (!persistentExternalRoot.isDirectory) return@runCatching false
-            val probe = File(persistentExternalRoot, ".write_test")
+            if (!dir.isDirectory) {
+                return "Ziel ist kein Ordner (${dir.absolutePath})"
+            }
+            val probe = File(dir, "firenes_write_check.tmp")
             probe.writeText("ok")
-            val ok = probe.exists()
-            probe.delete()
-            ok
-        }.getOrDefault(false)
+            val ok = probe.exists() && probe.length() > 0L
+            runCatching { probe.delete() }
+            if (ok) null else "Schreibprobe fehlgeschlagen (${dir.absolutePath})"
+        } catch (t: Throwable) {
+            "${t.javaClass.simpleName}: ${t.message ?: "Zugriff verweigert"}"
+        }
+    }
+
+    private fun findWritableDirectRoot(): Pair<File?, String?> {
+        val docsErr = testDirectRootWritable(persistentExternalRoot)
+        if (docsErr == null) return persistentExternalRoot to null
+        val dlErr = testDirectRootWritable(fallbackDownloadRoot)
+        if (dlErr == null) return fallbackDownloadRoot to null
+        return null to "$docsErr | $dlErr"
+    }
+
+    fun isExternalBackupWritable(): Boolean {
+        return findWritableDirectRoot().first != null
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun writeFileViaMediaStore(
+        collection: Uri,
+        relativePath: String,
+        displayName: String,
+        mimeType: String,
+        source: File
+    ): Result<Unit> = runCatching {
+        val resolver = context.contentResolver
+        val normalizedPath = if (relativePath.endsWith("/")) relativePath else "$relativePath/"
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} = ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+        val selectionArgs = arrayOf(normalizedPath, displayName)
+
+        val existingUri: Uri? = resolver.query(
+            collection,
+            arrayOf(MediaStore.MediaColumns._ID),
+            selection,
+            selectionArgs,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val id = cursor.getLong(0)
+                Uri.withAppendedPath(collection, id.toString())
+            } else {
+                null
+            }
+        }
+
+        if (existingUri != null) {
+            val updated = runCatching {
+                resolver.openOutputStream(existingUri, "wt")?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } != null
+            }.getOrDefault(false)
+            if (updated) return@runCatching
+            runCatching { resolver.delete(existingUri, null, null) }
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, normalizedPath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val insertedUri = resolver.insert(collection, values)
+            ?: error("MediaStore insert fehlgeschlagen für $displayName")
+        try {
+            val out = resolver.openOutputStream(insertedUri, "w")
+                ?: error("OutputStream null für $displayName")
+            out.use { stream ->
+                source.inputStream().use { input -> input.copyTo(stream) }
+            }
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(insertedUri, doneValues, null, null)
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(insertedUri, null, null) }
+            throw t
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun mirrorSlotViaMediaStore(
+        srcDir: File,
+        romId: String,
+        slot: Int
+    ): Pair<Boolean, String?> {
+        val state = stateFile(srcDir, slot)
+        if (!state.exists() || state.length() <= 0L) return false to null
+
+        val filesToMirror = buildList {
+            add(Triple(state, "slot_$slot.state", "application/octet-stream"))
+            val meta = metaFile(srcDir, slot)
+            if (meta.exists() && meta.length() > 0L) {
+                add(Triple(meta, "slot_$slot.meta", "text/plain"))
+            }
+            val thumb = thumbFile(srcDir, slot)
+            if (thumb.exists() && thumb.length() > 0L) {
+                add(Triple(thumb, "slot_$slot.png", "image/png"))
+            }
+        }
+
+        val targets = listOf(
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "Documents/FireNES-TV/Saves/$romId/",
+            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "Download/FireNES-TV/Saves/$romId/"
+        )
+
+        var lastError: String? = null
+        for ((collection, relPath) in targets) {
+            var allOk = true
+            for ((file, name, mime) in filesToMirror) {
+                val res = writeFileViaMediaStore(collection, relPath, name, mime, file)
+                if (res.isFailure) {
+                    val err = res.exceptionOrNull()
+                    lastError = "${err?.javaClass?.simpleName}: ${err?.message ?: "Fehler"}"
+                    allOk = false
+                    break
+                }
+            }
+            if (allOk) {
+                val baseLabel = if (relPath.startsWith("Documents/")) "Documents/FireNES-TV/Saves" else "Download/FireNES-TV/Saves"
+                return true to baseLabel
+            }
+        }
+        return false to lastError
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun restoreAllViaMediaStore(): Int {
+        var restoredSlots = 0
+        val restoredStateKeys = mutableSetOf<String>()
+        val resolver = context.contentResolver
+        val collections = listOf(
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        )
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH
+        )
+
+        for (collection in collections) {
+            runCatching {
+                resolver.query(collection, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val pathIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    if (idIdx < 0 || nameIdx < 0 || pathIdx < 0) return@use
+
+                    while (cursor.moveToNext()) {
+                        val relPath = cursor.getString(pathIdx) ?: continue
+                        val marker = "FireNES-TV/Saves/"
+                        val markerIdx = relPath.indexOf(marker, ignoreCase = true)
+                        if (markerIdx < 0) continue
+
+                        val displayName = cursor.getString(nameIdx) ?: continue
+                        if (!displayName.startsWith("slot_")) continue
+
+                        val romId = relPath.substring(markerIdx + marker.length)
+                            .trim('/')
+                            .substringBefore('/')
+                        if (romId.isBlank()) continue
+
+                        val uri = Uri.withAppendedPath(collection, cursor.getLong(idIdx).toString())
+                        val dstDir = internalDirForRom(romId)
+                        val dstFile = File(dstDir, displayName)
+                        val copied = runCatching {
+                            resolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(dstFile).use { out -> input.copyTo(out) }
+                            } != null
+                        }.getOrDefault(false)
+
+                        if (copied && displayName.endsWith(".state") && dstFile.length() > 0L) {
+                            if (restoredStateKeys.add("$romId/$displayName")) {
+                                restoredSlots++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return restoredSlots
     }
 
     private fun internalDirForRom(romId: String): File =
@@ -308,7 +505,14 @@ class SaveStateManager(private val context: Context) {
 
             // Mirror automatically to persistent external folder so APK updates/reinstalls keep saves!
             val mirrored = runCatching {
-                copySlotFiles(intDir, externalDirForRom(romId), slot)
+                val directRoot = findWritableDirectRoot().first
+                if (directRoot != null) {
+                    copySlotFiles(intDir, File(directRoot, romId), slot)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    mirrorSlotViaMediaStore(intDir, romId, slot).first
+                } else {
+                    false
+                }
             }.getOrDefault(false)
 
             SaveSlotInfo(
@@ -382,57 +586,178 @@ class SaveStateManager(private val context: Context) {
     }
 
     /**
-     * Copies all internal save states to Documents/FireNES-TV/Saves (1-click backup).
+     * Copies all internal save states to Documents/FireNES-TV/Saves (or Download/FireNES-TV/Saves / MediaStore fallback).
      */
     suspend fun backupAllToExternal(): BackupSummary = withContext(Dispatchers.IO) {
-        if (!isExternalBackupWritable()) {
-            return@withContext BackupSummary(
-                filesProcessed = 0,
-                backupDirPath = persistentExternalRoot.absolutePath,
-                writable = false,
-                errorMessage = "Kein Schreibzugriff. Bitte unter „ZIP-ROM importieren“ → „Speicherzugriff erlauben“ aktivieren."
-            )
-        }
-        var count = 0
-        runCatching {
-            internalRoot.listFiles()?.filter { it.isDirectory }?.forEach { romDir ->
-                val extDir = externalDirForRom(romDir.name)
-                for (slot in slotRange) {
-                    if (copySlotFiles(romDir, extDir, slot)) count++
-                }
+        val romDirs = runCatching {
+            internalRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
+        }.getOrDefault(emptyList<File>())
+
+        val hasAnyInternalSlot = romDirs.any { romDir ->
+            slotRange.any { slot ->
+                val f = stateFile(romDir, slot)
+                f.exists() && f.length() > 0L
             }
         }
+
+        // 1. Direct filesystem write (works on Fire OS 6/7 with WRITE_EXTERNAL_STORAGE and Fire OS 8 with All Files Access)
+        val (directRoot, directError) = findWritableDirectRoot()
+        if (directRoot != null) {
+            var count = 0
+            runCatching {
+                romDirs.forEach { romDir ->
+                    val extDir = File(directRoot, romDir.name)
+                    for (slot in slotRange) {
+                        if (copySlotFiles(romDir, extDir, slot)) count++
+                    }
+                }
+            }
+            return@withContext BackupSummary(
+                filesProcessed = count,
+                backupDirPath = directRoot.absolutePath,
+                writable = true,
+                errorMessage = if (!hasAnyInternalSlot) {
+                    "✓ Speicherzugriff funktioniert (${directRoot.name}), aber es gibt noch keine gespeicherten Spielstände."
+                } else null
+            )
+        }
+
+        // 2. Android 10+ (API 29+) MediaStore fallback (works on Fire OS 8 even WITHOUT MANAGE_EXTERNAL_STORAGE!)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (!hasAnyInternalSlot) {
+                val probeFile = File(context.cacheDir, "firenes_ms_probe.tmp")
+                var probeErr: String? = null
+                val probeOk = runCatching {
+                    probeFile.writeText("ok")
+                    val res = writeFileViaMediaStore(
+                        MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                        "Documents/FireNES-TV/Saves/",
+                        "firenes_backup_check.txt",
+                        "text/plain",
+                        probeFile
+                    )
+                    runCatching { probeFile.delete() }
+                    if (res.isFailure) {
+                        val err = res.exceptionOrNull()
+                        probeErr = "${err?.javaClass?.simpleName}: ${err?.message ?: "Fehler"}"
+                    }
+                    res.isSuccess
+                }.getOrElse { err ->
+                    probeErr = "${err.javaClass.simpleName}: ${err.message ?: "Fehler"}"
+                    false
+                }
+                return@withContext if (probeOk) {
+                    BackupSummary(
+                        filesProcessed = 0,
+                        backupDirPath = "Documents/FireNES-TV/Saves",
+                        writable = true,
+                        errorMessage = "✓ Schreibzugriff funktioniert (Documents/FireNES-TV/Saves), aber es gibt noch keine Spielstände."
+                    )
+                } else {
+                    BackupSummary(
+                        filesProcessed = 0,
+                        backupDirPath = persistentExternalRoot.absolutePath,
+                        writable = false,
+                        errorMessage = "Kein Schreibzugriff (${probeErr ?: directError ?: "Unbekannt"}). Tippe auf „Speicherzugriff prüfen“."
+                    )
+                }
+            }
+
+            var count = 0
+            var usedPath = "Documents/FireNES-TV/Saves"
+            var lastMsError: String? = null
+            var anyFailed = false
+
+            romDirs.forEach { romDir ->
+                for (slot in slotRange) {
+                    val state = stateFile(romDir, slot)
+                    if (!state.exists() || state.length() <= 0L) continue
+                    val (ok, info) = mirrorSlotViaMediaStore(romDir, romDir.name, slot)
+                    if (ok) {
+                        count++
+                        if (info != null) usedPath = info
+                    } else {
+                        anyFailed = true
+                        if (info != null) lastMsError = info
+                    }
+                }
+            }
+
+            if (count > 0 || !anyFailed) {
+                return@withContext BackupSummary(
+                    filesProcessed = count,
+                    backupDirPath = usedPath,
+                    writable = true
+                )
+            }
+
+            return@withContext BackupSummary(
+                filesProcessed = count,
+                backupDirPath = persistentExternalRoot.absolutePath,
+                writable = false,
+                errorMessage = "Kein Schreibzugriff (${lastMsError ?: directError ?: "Unbekannt"}). Tippe auf „Speicherzugriff prüfen“."
+            )
+        }
+
         BackupSummary(
-            filesProcessed = count,
+            filesProcessed = 0,
             backupDirPath = persistentExternalRoot.absolutePath,
-            writable = true
+            writable = false,
+            errorMessage = "Kein Schreibzugriff (${directError ?: "Berechtigung fehlt"}). Tippe auf „Speicherzugriff prüfen“."
         )
     }
 
     /**
-     * Restores all save states from Documents/FireNES-TV/Saves into internal storage (after APK reinstall).
+     * Restores all save states from Documents/FireNES-TV/Saves, Download/FireNES-TV/Saves, or MediaStore (API 29+).
      */
     suspend fun restoreAllFromExternal(): BackupSummary = withContext(Dispatchers.IO) {
-        if (!persistentExternalRoot.exists() || !persistentExternalRoot.canRead()) {
+        var count = 0
+        var usedPath = persistentExternalRoot.absolutePath
+        val candidates = listOf(persistentExternalRoot, fallbackDownloadRoot)
+        var anyReadable = false
+
+        for (root in candidates) {
+            if (runCatching { root.exists() && root.canRead() }.getOrDefault(false)) {
+                anyReadable = true
+                var rootCount = 0
+                runCatching {
+                    root.listFiles()?.filter { it.isDirectory }?.forEach { romDir ->
+                        val intDir = internalDirForRom(romDir.name)
+                        for (slot in slotRange) {
+                            if (copySlotFiles(romDir, intDir, slot)) rootCount++
+                        }
+                    }
+                }
+                if (rootCount > 0) {
+                    count += rootCount
+                    usedPath = root.absolutePath
+                }
+            }
+        }
+
+        if (count == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val msCount = restoreAllViaMediaStore()
+            if (msCount > 0) {
+                return@withContext BackupSummary(
+                    filesProcessed = msCount,
+                    backupDirPath = "Documents/FireNES-TV/Saves",
+                    writable = true
+                )
+            }
+        }
+
+        if (!anyReadable && count == 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return@withContext BackupSummary(
                 filesProcessed = 0,
                 backupDirPath = persistentExternalRoot.absolutePath,
                 writable = false,
-                errorMessage = "Kein Backup-Ordner lesbar. Prüfe den Speicherzugriff."
+                errorMessage = "Kein Backup-Ordner lesbar. Tippe auf „Speicherzugriff prüfen“."
             )
         }
-        var count = 0
-        runCatching {
-            persistentExternalRoot.listFiles()?.filter { it.isDirectory }?.forEach { romDir ->
-                val intDir = internalDirForRom(romDir.name)
-                for (slot in slotRange) {
-                    if (copySlotFiles(romDir, intDir, slot)) count++
-                }
-            }
-        }
+
         BackupSummary(
             filesProcessed = count,
-            backupDirPath = persistentExternalRoot.absolutePath,
+            backupDirPath = usedPath,
             writable = true
         )
     }

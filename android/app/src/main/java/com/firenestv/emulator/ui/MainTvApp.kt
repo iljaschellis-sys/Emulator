@@ -181,10 +181,15 @@ fun MainTvApp(
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            ContextCompat.checkSelfPermission(
+            val readOk = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.READ_EXTERNAL_STORAGE
             ) == PackageManager.PERMISSION_GRANTED
+            val writeOk = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            readOk && writeOk
         }
     }
 
@@ -283,15 +288,18 @@ fun MainTvApp(
     }
 
     val storagePermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results.values.isNotEmpty() && results.values.all { it }
         storageGranted = granted
         browserRefreshTick++
-        importStatusText = if (granted) {
-            "Speicherzugriff aktiviert."
+        val msg = if (granted) {
+            "Speicherzugriff (Lesen & Schreiben) aktiviert."
         } else {
-            "Speicherzugriff abgelehnt. Bitte Berechtigung erlauben, damit Downloads angezeigt werden."
+            "Speicherzugriff abgelehnt. Bitte Lesen & Schreiben in den Fire-TV-Einstellungen erlauben."
         }
+        importStatusText = msg
+        backupStatusText = if (granted) "✓ $msg" else msg
     }
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
@@ -357,19 +365,38 @@ fun MainTvApp(
                 context.startActivity(intent)
             }.isSuccess
             if (!opened) {
-                runCatching {
+                val openedAll = runCatching {
                     context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                }.onFailure {
-                    importStatusText =
-                        "Bitte erlaube den Speicherzugriff unter Fire-TV-Einstellungen → Apps → FireNES TV → Berechtigungen."
+                }.isSuccess
+                if (!openedAll) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }.onFailure {
+                        val msg =
+                            "Bitte erlaube den Speicherzugriff unter Fire-TV-Einstellungen → Apps → FireNES TV → Berechtigungen."
+                        importStatusText = msg
+                        backupStatusText = msg
+                    }
                 }
             }
         } else {
             runCatching {
-                storagePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                storagePermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    )
+                )
             }.onFailure {
-                importStatusText =
+                val msg =
                     "Bitte erlaube den Speicherzugriff unter Fire-TV-Einstellungen → Apps → FireNES TV → Berechtigungen."
+                importStatusText = msg
+                backupStatusText = msg
             }
         }
     }
@@ -555,155 +582,10 @@ fun MainTvApp(
                         }
                     }
 
-                    val heroRom = remember(recentRoms, allRoms) {
-                        recentRoms.firstOrNull() ?: allRoms.firstOrNull()
-                    }
-                    val heroLatestSave = remember(heroRom?.id, savesRefreshTick) {
-                        heroRom?.let { runCatching { saveManager.getLatestSlot(it.id, it.sha256) }.getOrNull() }
-                    }
-                    val heroCoverBitmap = remember(heroRom?.id, coverRefreshTick) {
-                        heroRom?.let { runCatching { coverManager.loadCoverBitmap(coverManager.getCoverPath(it.id)) }.getOrNull() }
-                    }
-
                     Column(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        // Hero Resume Card on Library Home
-                        if (activeSection == TvMenuSection.LIBRARY && heroRom != null) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(Color(0xFF211319), Color(0xFF141923))
-                                        ),
-                                        RoundedCornerShape(18.dp)
-                                    )
-                                    .border(1.dp, Color(0x3ADC2626), RoundedCornerShape(18.dp))
-                                    .padding(horizontal = 24.dp, vertical = 18.dp),
-                                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (heroCoverBitmap != null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(width = 76.dp, height = 104.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(Color(0xFF0D1118)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Image(
-                                            bitmap = heroCoverBitmap.asImageBitmap(),
-                                            contentDescription = heroRom.title,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    }
-                                }
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text(
-                                        text = if (heroRom.lastPlayedAt != null) "Zuletzt gespielt" else "Bereit zum Start",
-                                        color = Color(0xFFFCA5A5),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = heroRom.title,
-                                        color = Color.White,
-                                        fontSize = 24.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val metaParts = buildList {
-                                        add(heroRom.mapperName)
-                                        if (heroRom.isNes2) add("NES 2.0")
-                                        if (heroRom.totalPlayTimeMs >= 60_000L) add(formatPlayTime(heroRom.totalPlayTimeMs))
-                                        if (heroLatestSave != null) {
-                                            add("${heroLatestSave.label} (${heroLatestSave.formattedTime})")
-                                        }
-                                    }
-                                    Text(
-                                        text = metaParts.joinToString(" · "),
-                                        color = TvColors.TextSecondary,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    if (heroLatestSave != null) {
-                                        TvActionButton(
-                                            text = "Fortsetzen",
-                                            isPrimary = true,
-                                            onClick = { startRom(heroRom, heroLatestSave.slot) }
-                                        )
-                                    }
-                                    TvActionButton(
-                                        text = if (heroLatestSave != null) "Neu starten" else "Jetzt spielen",
-                                        isPrimary = heroLatestSave == null,
-                                        onClick = { startRom(heroRom, null) }
-                                    )
-                                    TvActionButton(
-                                        text = "Details",
-                                        onClick = { selectedDetailRomId = heroRom.id }
-                                    )
-                                }
-                            }
-                        }
-
-                        // Horizontal Recent Carousel on Library Home when multiple games were played
-                        if (activeSection == TvMenuSection.LIBRARY && recentRoms.size >= 2 && searchQuery.isBlank()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    text = "Schnellstart · Zuletzt gespielt",
-                                    color = TvColors.TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    items(recentRoms.take(8), key = { "carousel_${it.id}" }) { rom ->
-                                        val latest = remember(rom.id, savesRefreshTick) {
-                                            runCatching { saveManager.getLatestSlot(rom.id, rom.sha256) }.getOrNull()
-                                        }
-                                        Column(
-                                            modifier = Modifier
-                                                .width(230.dp)
-                                                .background(TvColors.CardElevated, RoundedCornerShape(14.dp))
-                                                .border(1.dp, TvColors.BorderHairline, RoundedCornerShape(14.dp))
-                                                .padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Text(
-                                                text = rom.title,
-                                                color = Color.White,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "${rom.mapperName} · ${formatPlayTime(rom.totalPlayTimeMs)}",
-                                                color = TvColors.TextMuted,
-                                                fontSize = 11.sp
-                                            )
-                                            TvActionButton(
-                                                text = if (latest != null) "Fortsetzen" else "Starten",
-                                                isPrimary = latest != null,
-                                                fontSizeSp = 12,
-                                                onClick = { startRom(rom, latest?.slot) },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
 
                         // Header, Search Box & Sort Controls
                         Row(
@@ -1305,7 +1187,7 @@ fun MainTvApp(
                                             scope.launch {
                                                 val res = saveManager.backupAllToExternal()
                                                 backupStatusText = res.errorMessage
-                                                    ?: "✓ ${res.filesProcessed} Spielstände in FireNES-TV/Saves gesichert"
+                                                    ?: "✓ ${res.filesProcessed} Spielstände gesichert (${res.backupDirPath})"
                                                 isBackingUp = false
                                             }
                                         }
@@ -1321,12 +1203,19 @@ fun MainTvApp(
                                             scope.launch {
                                                 val res = saveManager.restoreAllFromExternal()
                                                 backupStatusText = res.errorMessage
-                                                    ?: "✓ ${res.filesProcessed} Spielstände wiederhergestellt"
+                                                    ?: "✓ ${res.filesProcessed} Spielstände wiederhergestellt (${res.backupDirPath})"
                                                 savesRefreshTick++
                                                 isBackingUp = false
                                             }
                                         }
                                     }
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvActionButton(
+                                    text = "Speicherzugriff prüfen",
+                                    fontSizeSp = 12,
+                                    onClick = { requestStorageAccess() }
                                 )
                             }
                             backupStatusText?.let { msg ->
